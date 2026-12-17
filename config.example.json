@@ -1,0 +1,95 @@
+{
+  "server": {
+    "addr": "0.0.0.0:8600",
+    "default_toon": true
+  },
+  "auth": {
+    "virtual_keys_env": []
+  },
+  "default_image_model": "sdxl-default",
+  "workflows_dir": "workflows",
+  "models": {
+    "liquid-d1": {
+      "kind": "decision",
+      "max_in_flight": 16,
+      "tiers": [
+        { "upstreams": ["http://198.51.100.29:8081"], "fill_below": 4 },
+        { "upstreams": ["http://198.51.100.30:8081", "http://198.51.100.31:8081"] }
+      ]
+    },
+    "bge-m3": {
+      "kind": "embeddings",
+      "upstreams": ["http://198.51.100.29:8082"]
+    },
+    "qwen-local": {
+      "kind": "openai",
+      "upstreams": ["http://198.51.100.29:8000"],
+      "upstream_model": "Qwen/Qwen3-Coder"
+    }
+  },
+  "mcp": {
+    "services": {
+      "opnsense": {
+        "default_client": "zephyrex",
+        "toon": true,
+        "clients": {
+          "zephyrex": {
+            "primary": "house",
+            "sites": {
+              "house": { "url": "http://opnsense-mcp-house.example.internal:8500/mcp" },
+              "shop":  { "url": "http://opnsense-mcp-shop.example.internal:8500/mcp", "timeout_sec": 60 }
+            }
+          },
+          "globex": { "url": "http://opnsense-mcp-globex.example.internal:8500/mcp", "timeout_sec": 60 }
+        }
+      },
+      "nextcloud": {
+        "default_client": "zephyrex",
+        "toon": true,
+        "disabled_prefixes": ["nc_shopping_list_", "nc_news_"],
+        "clients": {
+          "zephyrex": { "url": "http://nextcloud-mcp.example.internal:8500/mcp" },
+          "globex":      { "url": "http://nextcloud-mcp-globex.example.internal:8500/mcp" }
+        }
+      },
+      "netbox": {
+        "url": "http://netbox-mcp.example.internal:8899/mcp",
+        "token_env": "NETBOX_MCP_AUTH_TOKEN",
+        "toon": true
+      },
+      "semaphore": {
+        "url": "http://semaphore-mcp.example.internal:8500/mcp",
+        "token_env": "SEMAPHORE_MCP_AUTH_TOKEN",
+        "toon": true
+      }
+    },
+    "mapped_tools": {
+      "kanban_comment": {
+        "description": "Post a dated work-log comment on a kanban card or task.",
+        "default_target": "zephyrex",
+        "input_schema": {
+          "type": "object",
+          "required": ["card_id", "body"],
+          "properties": {
+            "card_id": { "type": "integer", "description": "Card or task identifier." },
+            "body": { "type": "string", "description": "Comment text." }
+          }
+        },
+        "routes": {
+          "zephyrex": {
+            "service": "nextcloud",
+            "target": "zephyrex",
+            "upstream_tool": "deck_create_card_comment",
+            "arg_map": { "body": "message" }
+          },
+          "globex": {
+            "service": "nextcloud",
+            "target": "globex",
+            "upstream_tool": "deck_create_card_comment",
+            "arg_map": { "body": "message" }
+          }
+        }
+      }
+    }
+  }
+}

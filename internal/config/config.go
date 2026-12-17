@@ -1,0 +1,452 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+// Package config loads and validates the unified ai-gateway-go configuration.
+package config
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/JamesonRGrieve/ai-gateway-go/internal/pool"
+)
+
+// ServerConfig controls HTTP listener settings.
+type ServerConfig struct {
+	Addr        string `json:"addr,omitempty"`         // default "127.0.0.1:8600"
+	DefaultToon *bool  `json:"default_toon,omitempty"` // default true
+}
+
+// AuthConfig configures optional virtual API keys for gateway callers.
+type AuthConfig struct {
+	// VirtualKeysEnv names env vars whose values are accepted as Bearer keys.
+	VirtualKeysEnv []string `json:"virtual_keys_env,omitempty"`
+}
+
+// ModelConfig defines one OpenAI-surface model routed by the gateway.
+// Kind selects the backend adapter:
+//   - "openai"     : generic OpenAI-compatible chat/embeddings upstream (vLLM, llama-server, Ollama, OpenAI)
+//   - "decision"   : llama-server /v1/systemone decision model (systemone-bifrost-shim)
+//   - "embeddings" : llama-server --embedding /v1/embeddings pass-through
+//   - "comfyui"    : ComfyUI workflow image generation (comfyui-bifrost-shim)
+type ModelConfig struct {
+	Kind string `json:"kind"`
+	// Upstream pool (used by openai, decision, embeddings)
+	pool.Spec
+	// UpstreamModel optionally rewrites the "model" field sent to the upstream.
+	UpstreamModel string `json:"upstream_model,omitempty"`
+	// APIKeyEnv optionally resolves a Bearer token from env for upstream auth.
+	APIKeyEnv string `json:"api_key_env,omitempty"`
+	// TimeoutSec overrides the upstream HTTP timeout (0 uses provider default).
+	TimeoutSec float64 `json:"timeout_sec,omitempty"`
+
+	// ComfyUI-specific fields (when Kind == "comfyui")
+	ComfyUIURL string              `json:"comfyui_url,omitempty"`
+	Workflow   string              `json:"workflow,omitempty"`
+	Checkpoint string              `json:"checkpoint,omitempty"`
+	Bindings   map[string][]string `json:"bindings,omitempty"`
+	Defaults   map[string]any      `json:"defaults,omitempty"`
+}
+
+// MCPSiteConfig is one concrete upstream MCP endpoint belonging to a client.
+type MCPSiteConfig struct {
+	URL        string            `json:"url"`
+	TokenEnv   string            `json:"token_env,omitempty"`
+	Headers    map[string]string `json:"headers,omitempty"`
+	TimeoutSec float64           `json:"timeout_sec,omitempty"`
+}
+
+// ResolvedHeaders returns HTTP headers including any Bearer token resolved from TokenEnv.
+func (s MCPSiteConfig) ResolvedHeaders(getenv func(string) string) map[string]string {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	out := make(map[string]string, len(s.Headers)+1)
+	for k, v := range s.Headers {
+		out[k] = v
+	}
+	if s.TokenEnv != "" {
+		if tok := strings.TrimSpace(getenv(s.TokenEnv)); tok != "" {
+			if _, exists := out["Authorization"]; !exists {
+				out["Authorization"] = "Bearer " + tok
+			}
+		}
+	}
+	return out
+}
+
+// MCPClientConfig groups one or more sites under a client/tenant with a primary site.
+type MCPClientConfig struct {
+	Primary string                   `json:"primary,omitempty"`
+	Sites   map[string]MCPSiteConfig `json:"sites,omitempty"`
+	// Shorthand for single-site clients (url/token_env/headers/timeout_sec directly on client).
+	URL        string            `json:"url,omitempty"`
+	TokenEnv   string            `json:"token_env,omitempty"`
+	Headers    map[string]string `json:"headers,omitempty"`
+	TimeoutSec float64           `json:"timeout_sec,omitempty"`
+}
+
+// Normalize expands single-site shorthand into Sites["main"] and validates Primary.
+func (c *MCPClientConfig) Normalize(clientName string) error {
+	if len(c.Sites) == 0 {
+		if strings.TrimSpace(c.URL) == "" {
+			return fmt.Errorf("client %q must define either sites or url", clientName)
+		}
+		siteName := c.Primary
+		if siteName == "" {
+			siteName = "main"
+		}
+		c.Primary = siteName
+		c.Sites = map[string]MCPSiteConfig{
+			siteName: {
+				URL:        strings.TrimSpace(c.URL),
+				TokenEnv:   c.TokenEnv,
+				Headers:    c.Headers,
+				TimeoutSec: c.TimeoutSec,
+			},
+		}
+	}
+	if c.Primary == "" {
+		keys := make([]string, 0, len(c.Sites))
+		for k := range c.Sites {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		c.Primary = keys[0]
+	}
+	if _, ok := c.Sites[c.Primary]; !ok {
+		return fmt.Errorf("client %q primary site %q not found in sites", clientName, c.Primary)
+	}
+	for sname, s := range c.Sites {
+		if strings.TrimSpace(s.URL) == "" {
+			return fmt.Errorf("client %q site %q requires non-empty url", clientName, sname)
+		}
+		if s.TimeoutSec <= 0 {
+			s.TimeoutSec = 30
+			c.Sites[sname] = s
+		}
+	}
+	return nil
+}
+
+// MCPServiceConfig is one logical MCP service multiplexed across client[.site] endpoints.
+type MCPServiceConfig struct {
+	DefaultClient    string                     `json:"default_client,omitempty"`
+	Clients          map[string]MCPClientConfig `json:"clients,omitempty"`
+	Toon             *bool                      `json:"toon,omitempty"`
+	EnabledTools     []string                   `json:"enabled_tools,omitempty"`
+	DisabledTools    []string                   `json:"disabled_tools,omitempty"`
+	DisabledPrefixes []string                   `json:"disabled_prefixes,omitempty"`
+
+	// Single-target shorthand (e.g. netbox, semaphore).
+	URL        string            `json:"url,omitempty"`
+	TokenEnv   string            `json:"token_env,omitempty"`
+	Headers    map[string]string `json:"headers,omitempty"`
+	TimeoutSec float64           `json:"timeout_sec,omitempty"`
+}
+
+// Normalize expands single-target shorthand and validates all clients/sites.
+func (s *MCPServiceConfig) Normalize(name string, defaultToon bool) error {
+	if s.Toon == nil {
+		v := defaultToon
+		s.Toon = &v
+	}
+	if len(s.Clients) == 0 {
+		if strings.TrimSpace(s.URL) == "" {
+			return fmt.Errorf("mcp service %q must define either clients or url", name)
+		}
+		cname := s.DefaultClient
+		if cname == "" {
+			cname = "default"
+		}
+		s.DefaultClient = cname
+		s.Clients = map[string]MCPClientConfig{
+			cname: {
+				URL:        s.URL,
+				TokenEnv:   s.TokenEnv,
+				Headers:    s.Headers,
+				TimeoutSec: s.TimeoutSec,
+			},
+		}
+	}
+	for cname, c := range s.Clients {
+		if err := c.Normalize(cname); err != nil {
+			return fmt.Errorf("mcp service %q: %w", name, err)
+		}
+		s.Clients[cname] = c
+	}
+	if s.DefaultClient == "" && len(s.Clients) == 1 {
+		for cname := range s.Clients {
+			s.DefaultClient = cname
+		}
+	}
+	if s.DefaultClient != "" {
+		if _, ok := s.Clients[s.DefaultClient]; !ok {
+			return fmt.Errorf("mcp service %q default_client %q not in clients", name, s.DefaultClient)
+		}
+	}
+	return nil
+}
+
+// IsMultiTarget reports whether the service spans multiple clients or sites.
+func (s MCPServiceConfig) IsMultiTarget() bool {
+	if len(s.Clients) > 1 {
+		return true
+	}
+	for _, c := range s.Clients {
+		if len(c.Sites) > 1 {
+			return true
+		}
+	}
+	return false
+}
+
+// PrimarySite returns the site used for tool schema discovery.
+func (s MCPServiceConfig) PrimarySite() MCPSiteConfig {
+	cname := s.DefaultClient
+	if cname == "" {
+		keys := make([]string, 0, len(s.Clients))
+		for k := range s.Clients {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		cname = keys[0]
+	}
+	c := s.Clients[cname]
+	return c.Sites[c.Primary]
+}
+
+// ValidSelectors returns sorted client and client.site selectors.
+func (s MCPServiceConfig) ValidSelectors() []string {
+	cnames := make([]string, 0, len(s.Clients))
+	for k := range s.Clients {
+		cnames = append(cnames, k)
+	}
+	sort.Strings(cnames)
+	var out []string
+	for _, cname := range cnames {
+		out = append(out, cname)
+		c := s.Clients[cname]
+		if len(c.Sites) > 1 {
+			snames := make([]string, 0, len(c.Sites))
+			for sk := range c.Sites {
+				snames = append(snames, sk)
+			}
+			sort.Strings(snames)
+			for _, sname := range snames {
+				out = append(out, cname+"."+sname)
+			}
+		}
+	}
+	return out
+}
+
+// Resolve maps a client or client.site selector (or empty -> default_client primary)
+// to its canonical key ("client.site") and MCPSiteConfig.
+func (s MCPServiceConfig) Resolve(target string) (string, MCPSiteConfig, error) {
+	raw := strings.TrimSpace(target)
+	if raw == "" {
+		if s.DefaultClient == "" {
+			return "", MCPSiteConfig{}, fmt.Errorf("target required (valid: %s)", strings.Join(s.ValidSelectors(), ", "))
+		}
+		c := s.Clients[s.DefaultClient]
+		return c.PrimaryKey(s.DefaultClient), c.Sites[c.Primary], nil
+	}
+	var cname, sname string
+	if idx := strings.IndexByte(raw, '.'); idx >= 0 {
+		cname, sname = raw[:idx], raw[idx+1:]
+		if cname == "" || sname == "" || strings.ContainsRune(sname, '.') {
+			return "", MCPSiteConfig{}, fmt.Errorf("invalid target %q: expected 'client' or 'client.site'", raw)
+		}
+	} else {
+		cname = raw
+	}
+	c, ok := s.Clients[cname]
+	if !ok {
+		return "", MCPSiteConfig{}, fmt.Errorf("unknown client %q (valid: %s)", cname, strings.Join(s.ValidSelectors(), ", "))
+	}
+	if sname == "" {
+		sname = c.Primary
+	}
+	site, ok := c.Sites[sname]
+	if !ok {
+		snames := make([]string, 0, len(c.Sites))
+		for k := range c.Sites {
+			snames = append(snames, k)
+		}
+		sort.Strings(snames)
+		return "", MCPSiteConfig{}, fmt.Errorf("unknown site %q for client %q (valid: %s)", sname, cname, strings.Join(snames, ", "))
+	}
+	return cname + "." + sname, site, nil
+}
+
+// PrimaryKey returns "<client>.<primary>".
+func (c MCPClientConfig) PrimaryKey(clientName string) string {
+	return clientName + "." + c.Primary
+}
+
+// AllowsTool checks enabled/disabled tool filters.
+func (s MCPServiceConfig) AllowsTool(name string) bool {
+	if len(s.EnabledTools) > 0 {
+		found := false
+		for _, allowed := range s.EnabledTools {
+			if allowed == name {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	for _, blocked := range s.DisabledTools {
+		if blocked == name {
+			return false
+		}
+	}
+	for _, prefix := range s.DisabledPrefixes {
+		if strings.HasPrefix(name, prefix) {
+			return false
+		}
+	}
+	return true
+}
+
+// MappedTargetRoute binds one selector of a canonical mapped tool to a backend MCP tool.
+type MappedTargetRoute struct {
+	Service      string            `json:"service"`
+	Target       string            `json:"target,omitempty"`
+	UpstreamTool string            `json:"upstream_tool"`
+	ArgMap       map[string]string `json:"arg_map,omitempty"`
+	Defaults     map[string]any    `json:"defaults,omitempty"`
+}
+
+// MappedToolConfig exposes one canonical tool across heterogeneous upstream services.
+type MappedToolConfig struct {
+	Description   string                       `json:"description"`
+	InputSchema   map[string]any               `json:"input_schema,omitempty"`
+	DefaultTarget string                       `json:"default_target,omitempty"`
+	Toon          *bool                        `json:"toon,omitempty"`
+	Routes        map[string]MappedTargetRoute `json:"routes"`
+}
+
+// ResolveRoute resolves a selector (or bare client prefix when unambiguous) to a route.
+func (m MappedToolConfig) ResolveRoute(target string) (string, MappedTargetRoute, error) {
+	raw := strings.TrimSpace(target)
+	if raw == "" {
+		if m.DefaultTarget == "" {
+			return "", MappedTargetRoute{}, fmt.Errorf("target required (valid: %s)", strings.Join(m.ValidSelectors(), ", "))
+		}
+		return m.DefaultTarget, m.Routes[m.DefaultTarget], nil
+	}
+	if r, ok := m.Routes[raw]; ok {
+		return raw, r, nil
+	}
+	if !strings.ContainsRune(raw, '.') {
+		prefix := raw + "."
+		var matches []string
+		for k := range m.Routes {
+			if strings.HasPrefix(k, prefix) {
+				matches = append(matches, k)
+			}
+		}
+		if len(matches) == 1 {
+			return matches[0], m.Routes[matches[0]], nil
+		}
+	}
+	return "", MappedTargetRoute{}, fmt.Errorf("unknown target %q (valid: %s)", raw, strings.Join(m.ValidSelectors(), ", "))
+}
+
+// ValidSelectors returns sorted route keys.
+func (m MappedToolConfig) ValidSelectors() []string {
+	out := make([]string, 0, len(m.Routes))
+	for k := range m.Routes {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// MCPConfig holds all MCP services and cross-service mapped tools.
+type MCPConfig struct {
+	Services    map[string]MCPServiceConfig `json:"services,omitempty"`
+	MappedTools map[string]MappedToolConfig `json:"mapped_tools,omitempty"`
+}
+
+// GatewayConfig is the top-level ai-gateway-go configuration.
+type GatewayConfig struct {
+	Server       ServerConfig           `json:"server,omitempty"`
+	Auth         AuthConfig             `json:"auth,omitempty"`
+	DefaultImage string                 `json:"default_image_model,omitempty"`
+	WorkflowsDir string                 `json:"workflows_dir,omitempty"`
+	Models       map[string]ModelConfig `json:"models,omitempty"`
+	MCP          MCPConfig              `json:"mcp,omitempty"`
+	BaseDir      string                 `json:"-"` // directory of the loaded config file
+}
+
+// DefaultToon returns the global TOON default (true if unset).
+func (g GatewayConfig) DefaultToon() bool {
+	if g.Server.DefaultToon == nil {
+		return true
+	}
+	return *g.Server.DefaultToon
+}
+
+// Load parses and validates a JSON configuration file.
+func Load(path string) (*GatewayConfig, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := Parse(raw, filepath.Dir(path))
+	if err != nil {
+		return nil, fmt.Errorf("parse %s: %w", path, err)
+	}
+	return cfg, nil
+}
+
+// Parse decodes and validates raw JSON config bytes.
+func Parse(raw []byte, baseDir string) (*GatewayConfig, error) {
+	var cfg GatewayConfig
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return nil, err
+	}
+	cfg.BaseDir = baseDir
+	if cfg.Server.Addr == "" {
+		cfg.Server.Addr = "127.0.0.1:8600"
+	}
+	defaultToon := cfg.DefaultToon()
+
+	for name, svc := range cfg.MCP.Services {
+		if err := svc.Normalize(name, defaultToon); err != nil {
+			return nil, err
+		}
+		cfg.MCP.Services[name] = svc
+	}
+	for tname, mt := range cfg.MCP.MappedTools {
+		if len(mt.Routes) == 0 {
+			return nil, fmt.Errorf("mapped tool %q must define at least one route", tname)
+		}
+		if mt.DefaultTarget != "" {
+			if _, ok := mt.Routes[mt.DefaultTarget]; !ok {
+				return nil, fmt.Errorf("mapped tool %q default_target %q not in routes", tname, mt.DefaultTarget)
+			}
+		}
+		for sel, r := range mt.Routes {
+			if _, ok := cfg.MCP.Services[r.Service]; !ok {
+				return nil, fmt.Errorf("mapped tool %q route %q references unknown service %q", tname, sel, r.Service)
+			}
+			if strings.TrimSpace(r.UpstreamTool) == "" {
+				return nil, fmt.Errorf("mapped tool %q route %q requires upstream_tool", tname, sel)
+			}
+		}
+	}
+	if len(cfg.Models) == 0 && len(cfg.MCP.Services) == 0 {
+		return nil, errors.New("config must define at least one model or mcp service")
+	}
+	return &cfg, nil
+}

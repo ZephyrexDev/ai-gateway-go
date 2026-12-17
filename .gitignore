@@ -1,0 +1,6 @@
+.DS_Store
+/ai-gateway
+/bin/
+/dist/
+config.json
+*.local.json
