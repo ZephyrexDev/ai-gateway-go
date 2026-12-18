@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/JamesonRGrieve/ai-gateway-go/internal/auth"
@@ -38,6 +40,8 @@ type Provider interface {
 	HandleEmbeddings(w http.ResponseWriter, r *http.Request, rawBody []byte)
 	HandleImages(w http.ResponseWriter, r *http.Request, rawBody []byte)
 	HandleSystemOne(w http.ResponseWriter, r *http.Request, rawBody []byte)
+	HandleAudioSpeech(w http.ResponseWriter, r *http.Request, rawBody []byte)
+	HandleAudioMultipart(w http.ResponseWriter, r *http.Request, kind, path string, rawBody []byte, contentType string)
 }
 
 // BaseProvider supplies default "unsupported capability" responses so concrete
@@ -71,6 +75,16 @@ func (b BaseProvider) HandleImages(w http.ResponseWriter, _ *http.Request, _ []b
 // HandleSystemOne defaults to 400 unsupported.
 func (b BaseProvider) HandleSystemOne(w http.ResponseWriter, _ *http.Request, _ []byte) {
 	WriteError(w, http.StatusBadRequest, fmt.Sprintf("model %q (%s) does not support /v1/systemone", b.Model.ID, b.Model.Kind))
+}
+
+// HandleAudioSpeech defaults to 400 unsupported.
+func (b BaseProvider) HandleAudioSpeech(w http.ResponseWriter, _ *http.Request, _ []byte) {
+	WriteError(w, http.StatusBadRequest, fmt.Sprintf("model %q (%s) does not support /v1/audio/speech", b.Model.ID, b.Model.Kind))
+}
+
+// HandleAudioMultipart defaults to 400 unsupported.
+func (b BaseProvider) HandleAudioMultipart(w http.ResponseWriter, _ *http.Request, _, path string, _ []byte, _ string) {
+	WriteError(w, http.StatusBadRequest, fmt.Sprintf("model %q (%s) does not support %s", b.Model.ID, b.Model.Kind, path))
 }
 
 // RecordUsage emits a usage.Record if Tracker is configured and returns the computed Charge.
@@ -119,9 +133,11 @@ func SetGatewayHeaders(w http.ResponseWriter, model, upstreamURL string, totalTo
 	}
 }
 
-// Registry maps public model IDs to their Provider implementations.
+// Registry maps public model IDs and dynamic "<provider>/<model>" namespaces
+// to their Provider implementations.
 type Registry struct {
 	providers    map[string]Provider
+	prefixes     map[string]*PrefixProvider
 	defaultImage string
 }
 
@@ -129,6 +145,7 @@ type Registry struct {
 func BuildRegistry(cfg *config.GatewayConfig, httpClient *http.Client, tracker *usage.Tracker) (*Registry, error) {
 	reg := &Registry{
 		providers:    make(map[string]Provider, len(cfg.Models)),
+		prefixes:     make(map[string]*PrefixProvider, len(cfg.Providers)),
 		defaultImage: cfg.DefaultImage,
 	}
 	for name, m := range cfg.Models {
@@ -137,7 +154,7 @@ func BuildRegistry(cfg *config.GatewayConfig, httpClient *http.Client, tracker *
 			err error
 		)
 		switch m.Kind {
-		case "openai":
+		case "openai", "audio":
 			p, err = NewOpenAICompat(name, m, httpClient, tracker)
 		case "decision", "embeddings", "":
 			p, err = NewSystemOne(name, m, httpClient, tracker)
@@ -151,13 +168,44 @@ func BuildRegistry(cfg *config.GatewayConfig, httpClient *http.Client, tracker *
 		}
 		reg.providers[name] = p
 	}
+	for pname, pcfg := range cfg.Providers {
+		pp, err := NewPrefixProvider(pname, pcfg, httpClient, tracker)
+		if err != nil {
+			return nil, err
+		}
+		reg.prefixes[pname] = pp
+	}
 	return reg, nil
 }
 
-// Get looks up a provider by public model ID.
+// Get looks up a provider by exact public model ID, falling back to "<provider>/<model>"
+// prefix routing when a matching dynamic PrefixProvider is configured.
 func (r *Registry) Get(model string) (Provider, bool) {
-	p, ok := r.providers[model]
-	return p, ok
+	if p, ok := r.providers[model]; ok {
+		return p, true
+	}
+	if prefix, rest, ok := strings.Cut(model, "/"); ok && rest != "" {
+		if pp, exists := r.prefixes[prefix]; exists {
+			return pp.ForModel(model, rest), true
+		}
+	}
+	return nil, false
+}
+
+// Prefix returns a configured dynamic PrefixProvider by name.
+func (r *Registry) Prefix(name string) (*PrefixProvider, bool) {
+	pp, ok := r.prefixes[name]
+	return pp, ok
+}
+
+// PrefixNames returns sorted names of all configured dynamic PrefixProviders.
+func (r *Registry) PrefixNames() []string {
+	out := make([]string, 0, len(r.prefixes))
+	for k := range r.prefixes {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // DefaultImageModel returns the configured default image model ID.
@@ -177,22 +225,64 @@ func (r *Registry) SingleDecisionModel() (Provider, bool) {
 	return found, found != nil
 }
 
-// List returns all registered models sorted by ID.
+// List returns all static and dynamically discovered models sorted by ID.
 func (r *Registry) List() []ModelInfo {
-	out := make([]ModelInfo, 0, len(r.providers))
+	return r.ListContext(context.Background())
+}
+
+// ListContext returns all static models plus live-discovered models from configured
+// dynamic PrefixProviders (deduplicated with static models taking precedence).
+func (r *Registry) ListContext(ctx context.Context) []ModelInfo {
+	seen := make(map[string]ModelInfo, len(r.providers))
 	for _, p := range r.providers {
-		out = append(out, p.Info())
+		info := p.Info()
+		seen[info.ID] = info
+	}
+
+	if len(r.prefixes) > 0 {
+		type discResult struct {
+			models []ModelInfo
+		}
+		results := make([]discResult, len(r.prefixes))
+		names := r.PrefixNames()
+		var wg sync.WaitGroup
+		for i, name := range names {
+			pp := r.prefixes[name]
+			wg.Add(1)
+			go func(idx int, prov *PrefixProvider) {
+				defer wg.Done()
+				results[idx] = discResult{models: prov.DiscoverModels(ctx)}
+			}(i, pp)
+		}
+		wg.Wait()
+		for _, res := range results {
+			for _, m := range res.models {
+				if _, exists := seen[m.ID]; !exists {
+					seen[m.ID] = m
+				}
+			}
+		}
+	}
+
+	out := make([]ModelInfo, 0, len(seen))
+	for _, info := range seen {
+		out = append(out, info)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out
 }
 
-// PoolStatuses returns live per-model pool upstream snapshots.
+// PoolStatuses returns live per-model and per-provider pool upstream snapshots.
 func (r *Registry) PoolStatuses() map[string][]pool.UpstreamStatus {
-	out := make(map[string][]pool.UpstreamStatus, len(r.providers))
+	out := make(map[string][]pool.UpstreamStatus, len(r.providers)+len(r.prefixes))
 	for id, p := range r.providers {
 		if st := p.PoolStatus(); len(st) > 0 {
 			out[id] = st
+		}
+	}
+	for name, pp := range r.prefixes {
+		if st := pp.PoolStatus(); len(st) > 0 {
+			out["provider:"+name] = st
 		}
 	}
 	return out

@@ -50,6 +50,20 @@ func TestCalculatorPricingMarkupRetailAndCSV(t *testing.T) {
 		t.Fatalf("unexpected mcp charge: %+v", mcpCh)
 	}
 
+	// Audio per-request pricing (with markup and retail override).
+	audioCalc := NewCalculator(map[string]ModelPrice{
+		"speaches/*": {AudioRequestUSD: 0.01},
+		"tts-pro":    {AudioRequestUSD: 0.01, RetailAudioRequestUSD: 0.03},
+	}, []CustomerConfig{{ID: "globex", MarkupPct: 25}})
+	aCh := audioCalc.Compute("globex", "audio_transcription", "speaches/whisper-1", 0, 0, 0, 0)
+	if aCh.CostUSD != 0.01 || aCh.BillableUSD != 0.0125 {
+		t.Fatalf("unexpected audio markup charge: %+v", aCh)
+	}
+	rCh := audioCalc.Compute("globex", "audio_speech", "tts-pro", 0, 0, 0, 0)
+	if rCh.CostUSD != 0.01 || rCh.BillableUSD != 0.03 {
+		t.Fatalf("unexpected audio retail charge: %+v", rCh)
+	}
+
 	// Billing cycle start before and after cycle day 15.
 	before := CycleStart(time.Date(2026, 3, 10, 12, 0, 0, 0, time.UTC), 15)
 	if before != time.Date(2026, 2, 15, 0, 0, 0, 0, time.UTC) {

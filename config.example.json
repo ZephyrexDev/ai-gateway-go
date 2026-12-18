@@ -5,6 +5,7 @@
   },
   "auth": {
     "admin_key_env": "AI_GATEWAY_ADMIN_KEY",
+    "allow_anonymous": true,
     "virtual_keys": [
       {
         "id": "zephyrex-agents",
@@ -42,6 +43,7 @@
   "pricing": {
     "qwen-*": { "input_per_1m_usd": 0.40, "cached_input_per_1m_usd": 0.10, "output_per_1m_usd": 1.20 },
     "sdxl-*": { "image_usd": 0.02, "retail_image_usd": 0.04 },
+    "speaches/*": { "audio_request_usd": 0.005 },
     "nextcloud": { "mcp_call_usd": 0.0005 }
   },
   "model_aliases": {
@@ -74,6 +76,16 @@
     "bge-m3": {
       "kind": "embeddings",
       "upstreams": ["http://198.51.100.29:8082"]
+    }
+  },
+  "providers": {
+    "24gb": {
+      "upstreams": ["http://198.51.100.24:11434"],
+      "discovery_ttl_sec": 30
+    },
+    "speaches": {
+      "upstreams": ["http://198.51.100.92:8000"],
+      "discovery_ttl_sec": 60
     }
   },
   "mcp": {

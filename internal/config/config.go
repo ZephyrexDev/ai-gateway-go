@@ -31,6 +31,12 @@ type AuthConfig struct {
 	VirtualKeysEnv []string `json:"virtual_keys_env,omitempty"`
 	// AdminKeyEnv names the env var holding the Bearer token for /admin/* endpoints.
 	AdminKeyEnv string `json:"admin_key_env,omitempty"`
+	// AllowAnonymous permits unauthenticated requests when virtual keys are configured
+	// (matching Bifrost's enforce_auth_on_inference=false); tokens that ARE sent are still strictly validated.
+	AllowAnonymous bool `json:"allow_anonymous,omitempty"`
+	// AnonymousKeyID optionally attributes unauthenticated callers to a configured KeySpec
+	// for rate limits, model ACLs, and usage/billing attribution.
+	AnonymousKeyID string `json:"anonymous_key_id,omitempty"`
 }
 
 // UsageConfig configures per-key usage tracking and persistence.
@@ -41,7 +47,8 @@ type UsageConfig struct {
 
 // ModelConfig defines one OpenAI-surface model routed by the gateway.
 // Kind selects the backend adapter:
-//   - "openai"     : generic OpenAI-compatible chat/embeddings upstream (vLLM, llama-server, Ollama, OpenAI)
+//   - "openai"     : generic OpenAI-compatible chat/embeddings/audio upstream (vLLM, llama-server, Ollama, OpenAI)
+//   - "audio"      : OpenAI-compatible audio upstream (/v1/audio/{speech,transcriptions,translations,voices})
 //   - "decision"   : llama-server /v1/systemone decision model (systemone-bifrost-shim)
 //   - "embeddings" : llama-server --embedding /v1/embeddings pass-through
 //   - "comfyui"    : ComfyUI workflow image generation (comfyui-bifrost-shim)
@@ -62,6 +69,28 @@ type ModelConfig struct {
 	Checkpoint string              `json:"checkpoint,omitempty"`
 	Bindings   map[string][]string `json:"bindings,omitempty"`
 	Defaults   map[string]any      `json:"defaults,omitempty"`
+}
+
+// ProviderConfig defines a dynamic OpenAI-compatible provider namespace
+// (Bifrost-style "<provider>/<model>" prefix routing with live /v1/models discovery).
+type ProviderConfig struct {
+	pool.Spec
+	// APIKeyEnv optionally resolves a Bearer token from env for upstream auth.
+	APIKeyEnv string `json:"api_key_env,omitempty"`
+	// TimeoutSec overrides the upstream HTTP timeout (0 uses provider default).
+	TimeoutSec float64 `json:"timeout_sec,omitempty"`
+	// DiscoveryTTLSec caches GET /v1/models discovery per provider (default 30s; <0 disables discovery).
+	DiscoveryTTLSec float64 `json:"discovery_ttl_sec,omitempty"`
+	// StripPrefix strips "<provider>/" from the model name sent upstream (default true).
+	StripPrefix *bool `json:"strip_prefix,omitempty"`
+}
+
+// ShouldStripPrefix returns whether "<provider>/" should be stripped before forwarding (default true).
+func (p ProviderConfig) ShouldStripPrefix() bool {
+	if p.StripPrefix == nil {
+		return true
+	}
+	return *p.StripPrefix
 }
 
 // MCPSiteConfig is one concrete upstream MCP endpoint belonging to a client.
@@ -401,6 +430,7 @@ type GatewayConfig struct {
 	DefaultImage   string                        `json:"default_image_model,omitempty"`
 	WorkflowsDir   string                        `json:"workflows_dir,omitempty"`
 	Models         map[string]ModelConfig        `json:"models,omitempty"`
+	Providers      map[string]ProviderConfig     `json:"providers,omitempty"`
 	MCP            MCPConfig                     `json:"mcp,omitempty"`
 	BaseDir        string                        `json:"-"` // directory of the loaded config file
 }
@@ -462,8 +492,8 @@ func Parse(raw []byte, baseDir string) (*GatewayConfig, error) {
 			}
 		}
 	}
-	if len(cfg.Models) == 0 && len(cfg.MCP.Services) == 0 {
-		return nil, errors.New("config must define at least one model or mcp service")
+	if len(cfg.Models) == 0 && len(cfg.Providers) == 0 && len(cfg.MCP.Services) == 0 {
+		return nil, errors.New("config must define at least one model, provider, or mcp service")
 	}
 	return &cfg, nil
 }

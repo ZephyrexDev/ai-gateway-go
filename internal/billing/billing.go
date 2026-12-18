@@ -23,12 +23,14 @@ type ModelPrice struct {
 	OutputPer1MUSD      float64 `json:"output_per_1m_usd,omitempty"`
 	CachedInputPer1MUSD float64 `json:"cached_input_per_1m_usd,omitempty"`
 	ImageUSD            float64 `json:"image_usd,omitempty"`
+	AudioRequestUSD     float64 `json:"audio_request_usd,omitempty"`
 	MCPCallUSD          float64 `json:"mcp_call_usd,omitempty"`
 	// Retail overrides (optional); when zero, CustomerConfig.MarkupPct is applied to upstream cost.
-	RetailInputPer1MUSD  float64 `json:"retail_input_per_1m_usd,omitempty"`
-	RetailOutputPer1MUSD float64 `json:"retail_output_per_1m_usd,omitempty"`
-	RetailImageUSD       float64 `json:"retail_image_usd,omitempty"`
-	RetailMCPCallUSD     float64 `json:"retail_mcp_call_usd,omitempty"`
+	RetailInputPer1MUSD   float64 `json:"retail_input_per_1m_usd,omitempty"`
+	RetailOutputPer1MUSD  float64 `json:"retail_output_per_1m_usd,omitempty"`
+	RetailImageUSD        float64 `json:"retail_image_usd,omitempty"`
+	RetailAudioRequestUSD float64 `json:"retail_audio_request_usd,omitempty"`
+	RetailMCPCallUSD      float64 `json:"retail_mcp_call_usd,omitempty"`
 }
 
 // CustomerConfig defines one billable tenant/customer and its budget/markup policy.
@@ -141,6 +143,9 @@ func (c *Calculator) Compute(clientID, kind, modelOrService string, promptTok, c
 	if kind == "mcp" {
 		cost += p.MCPCallUSD
 	}
+	if strings.HasPrefix(kind, "audio") {
+		cost += p.AudioRequestUSD
+	}
 
 	markup := 1.0
 	if cust, hasCust := c.Customer(clientID); hasCust && cust.MarkupPct != 0 {
@@ -148,7 +153,7 @@ func (c *Calculator) Compute(clientID, kind, modelOrService string, promptTok, c
 	}
 
 	var billable float64
-	if p.RetailInputPer1MUSD > 0 || p.RetailOutputPer1MUSD > 0 || p.RetailImageUSD > 0 || p.RetailMCPCallUSD > 0 {
+	if p.RetailInputPer1MUSD > 0 || p.RetailOutputPer1MUSD > 0 || p.RetailImageUSD > 0 || p.RetailAudioRequestUSD > 0 || p.RetailMCPCallUSD > 0 {
 		inRate := p.RetailInputPer1MUSD
 		if inRate == 0 {
 			inRate = p.InputPer1MUSD * markup
@@ -161,6 +166,10 @@ func (c *Calculator) Compute(clientID, kind, modelOrService string, promptTok, c
 		if imgRate == 0 {
 			imgRate = p.ImageUSD * markup
 		}
+		audioRate := p.RetailAudioRequestUSD
+		if audioRate == 0 {
+			audioRate = p.AudioRequestUSD * markup
+		}
 		mcpRate := p.RetailMCPCallUSD
 		if mcpRate == 0 {
 			mcpRate = p.MCPCallUSD * markup
@@ -169,6 +178,9 @@ func (c *Calculator) Compute(clientID, kind, modelOrService string, promptTok, c
 			float64(images)*imgRate
 		if kind == "mcp" {
 			billable += mcpRate
+		}
+		if strings.HasPrefix(kind, "audio") {
+			billable += audioRate
 		}
 	} else {
 		billable = cost * markup

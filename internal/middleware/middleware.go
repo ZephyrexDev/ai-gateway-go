@@ -122,7 +122,10 @@ func VirtualKeyAuth(mgr *auth.Manager) Middleware {
 				next.ServeHTTP(w, r)
 				return
 			}
-			tok, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+			tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+			if !ok || strings.TrimSpace(tok) == "" {
+				tok = strings.TrimSpace(r.Header.Get("x-api-key"))
+			}
 			principal, err := mgr.Authenticate(tok)
 			if err != nil {
 				switch {

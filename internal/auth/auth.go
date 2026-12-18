@@ -215,12 +215,25 @@ func (e *keyEntry) recordUsage(now time.Time, tokens int64, billableUSD float64)
 
 // Manager holds active virtual keys, rate-limit windows, customer budgets, and admin key.
 type Manager struct {
-	mu            sync.RWMutex
-	entries       map[string]*keyEntry
-	customers     map[string]billing.CustomerConfig
-	customerSpend map[string]float64
-	adminHash     [32]byte
-	hasAdminHash  bool
+	mu             sync.RWMutex
+	entries        map[string]*keyEntry
+	customers      map[string]billing.CustomerConfig
+	customerSpend  map[string]float64
+	adminHash      [32]byte
+	hasAdminHash   bool
+	allowAnonymous bool
+	anonymousKeyID string
+}
+
+// ConfigureAnonymous enables or disables mixed anonymous + virtual-key mode.
+// When allow is true, requests without a Bearer/API-key token are permitted (using
+// anonymousKeyID if configured and present, else a synthetic "anonymous" principal),
+// while requests that DO provide a token are still strictly validated.
+func (m *Manager) ConfigureAnonymous(allow bool, anonymousKeyID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.allowAnonymous = allow
+	m.anonymousKeyID = strings.TrimSpace(anonymousKeyID)
 }
 
 // NewManager builds a Manager from structured KeySpecs, legacy flat VirtualKeysEnv,
@@ -353,20 +366,40 @@ func (m *Manager) AuthenticateAdmin(bearer string) bool {
 // Authenticate verifies a Bearer token, checks expiry, RPM/TPM, key & customer
 // budgets, and returns the Principal.
 func (m *Manager) Authenticate(bearer string) (*Principal, error) {
+	trimmed := strings.TrimSpace(bearer)
+
 	m.mu.RLock()
 	if len(m.entries) == 0 {
 		m.mu.RUnlock()
 		return nil, nil
 	}
-	h := hashSecret(strings.TrimSpace(bearer))
+
 	var matched *keyEntry
-	for _, e := range m.entries {
-		if !e.hasHash || e.principal.Disabled {
-			continue
+	if trimmed == "" {
+		if !m.allowAnonymous {
+			m.mu.RUnlock()
+			return nil, ErrUnauthorized
 		}
-		if subtle.ConstantTimeCompare(h[:], e.hash[:]) == 1 {
+		if m.anonymousKeyID == "" {
+			m.mu.RUnlock()
+			return &Principal{KeyID: "anonymous"}, nil
+		}
+		if e, ok := m.entries[m.anonymousKeyID]; ok && !e.principal.Disabled {
 			matched = e
-			break
+		} else {
+			m.mu.RUnlock()
+			return &Principal{KeyID: "anonymous"}, nil
+		}
+	} else {
+		h := hashSecret(trimmed)
+		for _, e := range m.entries {
+			if !e.hasHash || e.principal.Disabled {
+				continue
+			}
+			if subtle.ConstantTimeCompare(h[:], e.hash[:]) == 1 {
+				matched = e
+				break
+			}
 		}
 	}
 	var custCfg billing.CustomerConfig

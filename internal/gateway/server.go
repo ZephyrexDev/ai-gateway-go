@@ -6,10 +6,14 @@
 package gateway
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"mime"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"sort"
@@ -63,6 +67,7 @@ func New(cfg *config.GatewayConfig, opts Options) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("init auth manager: %w", err)
 	}
+	authMgr.ConfigureAnonymous(cfg.Auth.AllowAnonymous, cfg.Auth.AnonymousKeyID)
 	tracker, err := usage.NewTracker(cfg.Usage.LogPath, calc, authMgr.RecordUsage)
 	if err != nil {
 		return nil, fmt.Errorf("init usage tracker: %w", err)
@@ -113,6 +118,10 @@ func New(cfg *config.GatewayConfig, opts Options) (*Server, error) {
 		mux.HandleFunc("POST /v1/messages", s.handleAnthropicMessages)
 		mux.HandleFunc("POST /v1/embeddings", s.handleEmbeddings)
 		mux.HandleFunc("POST /v1/systemone", s.handleSystemOne)
+		mux.HandleFunc("POST /v1/audio/speech", s.handleAudioSpeech)
+		mux.HandleFunc("POST /v1/audio/transcriptions", s.handleAudioTranscriptions)
+		mux.HandleFunc("POST /v1/audio/translations", s.handleAudioTranslations)
+		mux.HandleFunc("GET /v1/audio/voices", s.handleAudioVoices)
 	}
 	if opts.EnableImages {
 		mux.HandleFunc("POST /v1/images/generations", s.handleImages)
@@ -220,6 +229,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	provider.WriteJSON(w, http.StatusOK, map[string]any{
 		"status":       "ok",
 		"models":       len(s.Config.Models),
+		"providers":    s.Registry.PrefixNames(),
 		"mcp_services": svcs,
 		"mapped_tools": mapped,
 	})
@@ -381,7 +391,7 @@ func (s *Server) modelChain(requested string) []string {
 
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	p := auth.FromContext(r.Context())
-	all := s.Registry.List()
+	all := s.Registry.ListContext(r.Context())
 	visible := make([]provider.ModelInfo, 0, len(all))
 	for _, m := range all {
 		if p.AllowsModel(m.ID) {
@@ -572,4 +582,203 @@ func (s *Server) handleSystemOne(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.HandleSystemOne(w, r, raw)
+}
+
+func (s *Server) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
+	raw, model, err := readBodyAndModel(r)
+	if err != nil {
+		provider.WriteError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if model == "" {
+		provider.WriteError(w, http.StatusBadRequest, "missing required field \"model\"")
+		return
+	}
+	if !checkModelAccess(w, r, model) {
+		return
+	}
+	chain := s.modelChain(model)
+	if len(chain) == 1 {
+		p, ok := s.Registry.Get(chain[0])
+		if !ok {
+			provider.WriteError(w, http.StatusNotFound, fmt.Sprintf("model %q not found; see GET /v1/models", model))
+			return
+		}
+		p.HandleAudioSpeech(w, r, raw)
+		return
+	}
+	var lastRec *httptest.ResponseRecorder
+	for i, candidate := range chain {
+		if !auth.FromContext(r.Context()).AllowsModel(candidate) {
+			continue
+		}
+		p, ok := s.Registry.Get(candidate)
+		if !ok {
+			continue
+		}
+		if i == len(chain)-1 && lastRec == nil {
+			p.HandleAudioSpeech(w, r, raw)
+			return
+		}
+		rec := httptest.NewRecorder()
+		p.HandleAudioSpeech(rec, r, raw)
+		lastRec = rec
+		if rec.Code < 500 {
+			copyResponse(w, rec)
+			return
+		}
+	}
+	if lastRec != nil {
+		copyResponse(w, lastRec)
+		return
+	}
+	provider.WriteError(w, http.StatusNotFound, fmt.Sprintf("model %q not found; see GET /v1/models", model))
+}
+
+func readMultipartBodyAndModel(r *http.Request) ([]byte, string, string, error) {
+	ct := r.Header.Get("Content-Type")
+	mediaType, params, err := mime.ParseMediaType(ct)
+	if err != nil || !strings.HasPrefix(mediaType, "multipart/") {
+		return nil, "", "", errors.New("expected multipart/form-data Content-Type")
+	}
+	boundary := params["boundary"]
+	if boundary == "" {
+		return nil, "", "", errors.New("missing multipart boundary")
+	}
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		return nil, "", "", fmt.Errorf("read request body: %w", err)
+	}
+	mr := multipart.NewReader(bytes.NewReader(raw), boundary)
+	var model string
+	for {
+		part, perr := mr.NextPart()
+		if errors.Is(perr, io.EOF) {
+			break
+		}
+		if perr != nil {
+			return nil, "", "", fmt.Errorf("parse multipart form: %w", perr)
+		}
+		if part.FormName() == "model" {
+			val, rerr := io.ReadAll(part)
+			_ = part.Close()
+			if rerr != nil {
+				return nil, "", "", fmt.Errorf("read model field: %w", rerr)
+			}
+			model = strings.TrimSpace(string(val))
+			break
+		}
+		_, _ = io.Copy(io.Discard, part)
+		_ = part.Close()
+	}
+	return raw, ct, model, nil
+}
+
+func (s *Server) handleAudioMultipart(w http.ResponseWriter, r *http.Request, kind, path string) {
+	raw, ct, model, err := readMultipartBodyAndModel(r)
+	if err != nil {
+		provider.WriteError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if model == "" {
+		provider.WriteError(w, http.StatusBadRequest, "missing required form field \"model\"")
+		return
+	}
+	if !checkModelAccess(w, r, model) {
+		return
+	}
+	chain := s.modelChain(model)
+	if len(chain) == 1 {
+		p, ok := s.Registry.Get(chain[0])
+		if !ok {
+			provider.WriteError(w, http.StatusNotFound, fmt.Sprintf("model %q not found; see GET /v1/models", model))
+			return
+		}
+		p.HandleAudioMultipart(w, r, kind, path, raw, ct)
+		return
+	}
+	var lastRec *httptest.ResponseRecorder
+	for i, candidate := range chain {
+		if !auth.FromContext(r.Context()).AllowsModel(candidate) {
+			continue
+		}
+		p, ok := s.Registry.Get(candidate)
+		if !ok {
+			continue
+		}
+		if i == len(chain)-1 && lastRec == nil {
+			p.HandleAudioMultipart(w, r, kind, path, raw, ct)
+			return
+		}
+		rec := httptest.NewRecorder()
+		p.HandleAudioMultipart(rec, r, kind, path, raw, ct)
+		lastRec = rec
+		if rec.Code < 500 {
+			copyResponse(w, rec)
+			return
+		}
+	}
+	if lastRec != nil {
+		copyResponse(w, lastRec)
+		return
+	}
+	provider.WriteError(w, http.StatusNotFound, fmt.Sprintf("model %q not found; see GET /v1/models", model))
+}
+
+func (s *Server) handleAudioTranscriptions(w http.ResponseWriter, r *http.Request) {
+	s.handleAudioMultipart(w, r, "audio_transcription", "/v1/audio/transcriptions")
+}
+
+func (s *Server) handleAudioTranslations(w http.ResponseWriter, r *http.Request) {
+	s.handleAudioMultipart(w, r, "audio_translation", "/v1/audio/translations")
+}
+
+func (s *Server) handleAudioVoices(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	if provName := strings.TrimSpace(q.Get("provider")); provName != "" {
+		pp, ok := s.Registry.Prefix(provName)
+		if !ok {
+			provider.WriteError(w, http.StatusNotFound, fmt.Sprintf("provider %q not found", provName))
+			return
+		}
+		body, ct, code, ok := pp.FetchVoices(r.Context())
+		if !ok {
+			provider.WriteError(w, http.StatusBadGateway, fmt.Sprintf("provider %q did not return voices", provName))
+			return
+		}
+		w.Header().Set("Content-Type", ct)
+		w.WriteHeader(code)
+		_, _ = w.Write(body)
+		return
+	}
+	if modelName := strings.TrimSpace(q.Get("model")); modelName != "" {
+		resolved := s.resolveModelAlias(modelName)
+		p, ok := s.Registry.Get(resolved)
+		if !ok {
+			provider.WriteError(w, http.StatusNotFound, fmt.Sprintf("model %q not found", modelName))
+			return
+		}
+		if o, isOpenAI := p.(*provider.OpenAICompat); isOpenAI {
+			if body, ct, code, ok := o.FetchVoices(r.Context()); ok {
+				w.Header().Set("Content-Type", ct)
+				w.WriteHeader(code)
+				_, _ = w.Write(body)
+				return
+			}
+		}
+		provider.WriteError(w, http.StatusBadGateway, fmt.Sprintf("model %q does not expose /v1/audio/voices", modelName))
+		return
+	}
+	// Fallback: probe dynamic providers in sorted order for the first responsive /v1/audio/voices.
+	for _, pname := range s.Registry.PrefixNames() {
+		if pp, ok := s.Registry.Prefix(pname); ok {
+			if body, ct, code, ok := pp.FetchVoices(r.Context()); ok {
+				w.Header().Set("Content-Type", ct)
+				w.WriteHeader(code)
+				_, _ = w.Write(body)
+				return
+			}
+		}
+	}
+	provider.WriteJSON(w, http.StatusOK, map[string]any{"voices": []any{}})
 }

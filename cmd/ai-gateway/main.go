@@ -56,8 +56,8 @@ func run(rawArgs []string) int {
 			return 1
 		}
 		_ = srv.Close()
-		fmt.Printf("ok: %d model(s), %d mcp service(s), %d mapped tool(s), %d virtual key(s)\n",
-			len(cfg.Models), len(cfg.MCP.Services), len(cfg.MCP.MappedTools), len(cfg.Auth.VirtualKeys))
+		fmt.Printf("ok: %d model(s), %d provider(s), %d mcp service(s), %d mapped tool(s), %d virtual key(s)\n",
+			len(cfg.Models), len(cfg.Providers), len(cfg.MCP.Services), len(cfg.MCP.MappedTools), len(cfg.Auth.VirtualKeys))
 		return 0
 	}
 
@@ -124,6 +124,7 @@ func run(rawArgs []string) int {
 		"mode", subcmd,
 		"addr", addr,
 		"models", len(cur.Config.Models),
+		"providers", len(cur.Config.Providers),
 		"mcp_services", len(cur.Config.MCP.Services),
 		"mapped_tools", len(cur.Config.MCP.MappedTools),
 		"virtual_keys", len(cur.Config.Auth.VirtualKeys),

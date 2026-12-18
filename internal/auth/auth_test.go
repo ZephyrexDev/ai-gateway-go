@@ -74,3 +74,49 @@ func TestVirtualKeyACLsRateLimitsAndBudget(t *testing.T) {
 		t.Fatalf("expected ErrUnauthorized after delete, got %v", err)
 	}
 }
+
+func TestAllowAnonymousMixedMode(t *testing.T) {
+	t.Parallel()
+	env := map[string]string{
+		"KEY_NAMED": "sk-named",
+		"KEY_ANON":  "sk-anon-default",
+	}
+	specs := []KeySpec{
+		{ID: "named-key", KeyEnv: "KEY_NAMED", Client: "globex"},
+		{ID: "lan-default", KeyEnv: "KEY_ANON", Client: "zephyrex", AllowedModels: []string{"24gb/*"}, RPMLimit: 1},
+	}
+	mgr, err := NewManager(specs, nil, "", nil, func(k string) string { return env[k] })
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	// Default: anonymous rejected.
+	if _, err := mgr.Authenticate(""); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized by default, got %v", err)
+	}
+
+	// Synthetic anonymous mode: empty token allowed, invalid token still rejected!
+	mgr.ConfigureAnonymous(true, "")
+	p, err := mgr.Authenticate("")
+	if err != nil || p == nil || p.KeyID != "anonymous" {
+		t.Fatalf("expected synthetic anonymous principal, got p=%+v err=%v", p, err)
+	}
+	if _, err := mgr.Authenticate("sk-wrong"); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("invalid token must still fail in allow_anonymous mode, got %v", err)
+	}
+	pNamed, err := mgr.Authenticate("sk-named")
+	if err != nil || pNamed == nil || pNamed.KeyID != "named-key" || pNamed.Client != "globex" {
+		t.Fatalf("named token failed: p=%+v err=%v", pNamed, err)
+	}
+
+	// Attributed anonymous mode: maps empty token to "lan-default" and enforces its ACL & RPM.
+	mgr.ConfigureAnonymous(true, "lan-default")
+	pLan, err := mgr.Authenticate("")
+	if err != nil || pLan == nil || pLan.KeyID != "lan-default" || !pLan.AllowsModel("24gb/qwen") || pLan.AllowsModel("72gb/qwen") {
+		t.Fatalf("unexpected lan-default principal: p=%+v err=%v", pLan, err)
+	}
+	// Second anonymous request hits lan-default's RPMLimit=1.
+	if _, err := mgr.Authenticate(""); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("expected ErrRateLimited on lan-default, got %v", err)
+	}
+}
