@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-// Package gateway composes the AI provider registry, MCP router, virtual-key
-// auth manager, usage tracker, admin API, Prometheus metrics, and atomic hot
-// reload into one HTTP handler (or subsystem-scoped handlers).
+// Package gateway composes the AI provider registry, Anthropic /v1/messages
+// translator, MCP router, virtual-key auth & customer budgets, billing/usage
+// tracker, admin API, Prometheus metrics, and atomic hot reload.
 package gateway
 
 import (
@@ -11,11 +11,14 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"sort"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/JamesonRGrieve/ai-gateway-go/internal/auth"
+	"github.com/JamesonRGrieve/ai-gateway-go/internal/billing"
 	"github.com/JamesonRGrieve/ai-gateway-go/internal/config"
 	"github.com/JamesonRGrieve/ai-gateway-go/internal/mcp"
 	"github.com/JamesonRGrieve/ai-gateway-go/internal/middleware"
@@ -44,6 +47,7 @@ func AllEnabled() Options {
 // Server is one immutable assembled ai-gateway-go runtime snapshot.
 type Server struct {
 	Config    *config.GatewayConfig
+	Billing   *billing.Calculator
 	Auth      *auth.Manager
 	Tracker   *usage.Tracker
 	Registry  *provider.Registry
@@ -54,15 +58,20 @@ type Server struct {
 
 // New validates and wires all enabled subsystems into an http.Handler.
 func New(cfg *config.GatewayConfig, opts Options) (*Server, error) {
-	authMgr, err := auth.NewManager(cfg.Auth.VirtualKeys, cfg.Auth.VirtualKeysEnv, cfg.Auth.AdminKeyEnv, nil)
+	calc := billing.NewCalculator(cfg.Pricing, cfg.Customers)
+	authMgr, err := auth.NewManager(cfg.Auth.VirtualKeys, cfg.Auth.VirtualKeysEnv, cfg.Auth.AdminKeyEnv, cfg.Customers, nil)
 	if err != nil {
 		return nil, fmt.Errorf("init auth manager: %w", err)
 	}
-	tracker, err := usage.NewTracker(cfg.Usage.LogPath, authMgr.RecordTokens)
+	tracker, err := usage.NewTracker(cfg.Usage.LogPath, calc, authMgr.RecordUsage)
 	if err != nil {
 		return nil, fmt.Errorf("init usage tracker: %w", err)
 	}
-	authMgr.SeedTotalTokens(tracker.KeyTokenTotals())
+	authMgr.SeedTotals(
+		tracker.KeyTokenTotals(),
+		tracker.KeySpendTotals(),
+		tracker.CustomerCycleSpendTotals(time.Now()),
+	)
 
 	reg, err := provider.BuildRegistry(cfg, opts.HTTPClient, tracker)
 	if err != nil {
@@ -74,6 +83,7 @@ func New(cfg *config.GatewayConfig, opts Options) (*Server, error) {
 	mux := http.NewServeMux()
 	s := &Server{
 		Config:    cfg,
+		Billing:   calc,
 		Auth:      authMgr,
 		Tracker:   tracker,
 		Registry:  reg,
@@ -84,8 +94,11 @@ func New(cfg *config.GatewayConfig, opts Options) (*Server, error) {
 	mux.HandleFunc("GET /health", s.handleHealth)
 	mux.HandleFunc("GET /metrics", s.handleMetrics)
 
-	// Admin control plane (protected by AdminKeyEnv).
+	// Admin & billing control plane (protected by AdminKeyEnv).
 	mux.HandleFunc("GET /admin/usage", s.requireAdmin(s.handleAdminUsage))
+	mux.HandleFunc("GET /admin/billing/summary", s.requireAdmin(s.handleAdminBillingSummary))
+	mux.HandleFunc("GET /admin/billing/export.csv", s.requireAdmin(s.handleAdminBillingCSV))
+	mux.HandleFunc("GET /admin/customers", s.requireAdmin(s.handleAdminCustomers))
 	mux.HandleFunc("GET /admin/pools", s.requireAdmin(s.handleAdminPools))
 	mux.HandleFunc("GET /admin/keys", s.requireAdmin(s.handleAdminListKeys))
 	mux.HandleFunc("POST /admin/keys", s.requireAdmin(s.handleAdminUpsertKey))
@@ -97,6 +110,7 @@ func New(cfg *config.GatewayConfig, opts Options) (*Server, error) {
 	}
 	if opts.EnableLLM {
 		mux.HandleFunc("POST /v1/chat/completions", s.handleChat)
+		mux.HandleFunc("POST /v1/messages", s.handleAnthropicMessages)
 		mux.HandleFunc("POST /v1/embeddings", s.handleEmbeddings)
 		mux.HandleFunc("POST /v1/systemone", s.handleSystemOne)
 	}
@@ -239,10 +253,66 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	_, _ = w.Write([]byte(b.String()))
 }
 
+func parseTimeParam(raw string, endOfDay bool) (time.Time, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Time{}, nil
+	}
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return t.UTC(), nil
+	}
+	if d, err := time.Parse("2006-01-02", raw); err == nil {
+		if endOfDay {
+			return d.Add(24*time.Hour - time.Nanosecond).UTC(), nil
+		}
+		return d.UTC(), nil
+	}
+	return time.Time{}, fmt.Errorf("invalid date/timestamp %q (use YYYY-MM-DD or RFC3339)", raw)
+}
+
 func (s *Server) handleAdminUsage(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	snap := s.Tracker.Snapshot(q.Get("key_id"), q.Get("client"), q.Get("model"))
 	provider.WriteJSON(w, http.StatusOK, snap)
+}
+
+func (s *Server) handleAdminBillingSummary(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	from, err := parseTimeParam(q.Get("from"), false)
+	if err != nil {
+		provider.WriteError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	to, err := parseTimeParam(q.Get("to"), true)
+	if err != nil {
+		provider.WriteError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	rep := s.Tracker.BillingReport(q.Get("client"), from, to)
+	provider.WriteJSON(w, http.StatusOK, rep)
+}
+
+func (s *Server) handleAdminBillingCSV(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	from, err := parseTimeParam(q.Get("from"), false)
+	if err != nil {
+		provider.WriteError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	to, err := parseTimeParam(q.Get("to"), true)
+	if err != nil {
+		provider.WriteError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	rep := s.Tracker.BillingReport(q.Get("client"), from, to)
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="ai-gateway-billing.csv"`)
+	w.WriteHeader(http.StatusOK)
+	_ = billing.WriteCSV(w, rep)
+}
+
+func (s *Server) handleAdminCustomers(w http.ResponseWriter, _ *http.Request) {
+	provider.WriteJSON(w, http.StatusOK, map[string]any{"customers": s.Billing.Customers()})
 }
 
 func (s *Server) handleAdminPools(w http.ResponseWriter, _ *http.Request) {
@@ -290,6 +360,25 @@ func (s *Server) handleAdminReload(w http.ResponseWriter, _ *http.Request) {
 	provider.WriteJSON(w, http.StatusOK, map[string]any{"status": "reloaded"})
 }
 
+func (s *Server) resolveModelAlias(model string) string {
+	if target, ok := s.Config.ModelAliases[model]; ok && target != "" {
+		return target
+	}
+	return model
+}
+
+func (s *Server) modelChain(requested string) []string {
+	primary := s.resolveModelAlias(requested)
+	chain := []string{primary}
+	for _, fb := range s.Config.FallbackModels[primary] {
+		resolved := s.resolveModelAlias(fb)
+		if resolved != "" && resolved != primary {
+			chain = append(chain, resolved)
+		}
+	}
+	return chain
+}
+
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	p := auth.FromContext(r.Context())
 	all := s.Registry.List()
@@ -327,6 +416,16 @@ func checkModelAccess(w http.ResponseWriter, r *http.Request, model string) bool
 	return true
 }
 
+func copyResponse(dst http.ResponseWriter, src *httptest.ResponseRecorder) {
+	for k, vals := range src.Header() {
+		for _, v := range vals {
+			dst.Header().Add(k, v)
+		}
+	}
+	dst.WriteHeader(src.Code)
+	_, _ = dst.Write(src.Body.Bytes())
+}
+
 func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	raw, model, err := readBodyAndModel(r)
 	if err != nil {
@@ -336,12 +435,77 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	if !checkModelAccess(w, r, model) {
 		return
 	}
-	p, ok := s.Registry.Get(model)
-	if !ok {
-		provider.WriteError(w, http.StatusNotFound, fmt.Sprintf("model %q not found; see GET /v1/models", model))
+	chain := s.modelChain(model)
+	if len(chain) == 1 {
+		p, ok := s.Registry.Get(chain[0])
+		if !ok {
+			provider.WriteError(w, http.StatusNotFound, fmt.Sprintf("model %q not found; see GET /v1/models", model))
+			return
+		}
+		p.HandleChat(w, r, raw)
 		return
 	}
-	p.HandleChat(w, r, raw)
+
+	var lastRec *httptest.ResponseRecorder
+	for i, candidate := range chain {
+		if !auth.FromContext(r.Context()).AllowsModel(candidate) {
+			continue
+		}
+		p, ok := s.Registry.Get(candidate)
+		if !ok {
+			continue
+		}
+		if i == len(chain)-1 && lastRec == nil {
+			p.HandleChat(w, r, raw)
+			return
+		}
+		rec := httptest.NewRecorder()
+		p.HandleChat(rec, r, raw)
+		lastRec = rec
+		if rec.Code < 500 {
+			copyResponse(w, rec)
+			return
+		}
+	}
+	if lastRec != nil {
+		copyResponse(w, lastRec)
+		return
+	}
+	provider.WriteError(w, http.StatusNotFound, fmt.Sprintf("model %q not found; see GET /v1/models", model))
+}
+
+func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) {
+	raw, model, err := readBodyAndModel(r)
+	if err != nil {
+		provider.WriteError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if !checkModelAccess(w, r, model) {
+		return
+	}
+	chain := s.modelChain(model)
+	var lastRec *httptest.ResponseRecorder
+	for _, candidate := range chain {
+		if !auth.FromContext(r.Context()).AllowsModel(candidate) {
+			continue
+		}
+		p, ok := s.Registry.Get(candidate)
+		if !ok {
+			continue
+		}
+		rec := httptest.NewRecorder()
+		provider.ServeAnthropicViaChat(rec, r, p, raw)
+		lastRec = rec
+		if rec.Code < 500 {
+			copyResponse(w, rec)
+			return
+		}
+	}
+	if lastRec != nil {
+		copyResponse(w, lastRec)
+		return
+	}
+	provider.WriteError(w, http.StatusNotFound, fmt.Sprintf("model %q not found; see GET /v1/models", model))
 }
 
 func (s *Server) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
@@ -353,7 +517,8 @@ func (s *Server) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 	if !checkModelAccess(w, r, model) {
 		return
 	}
-	p, ok := s.Registry.Get(model)
+	resolved := s.resolveModelAlias(model)
+	p, ok := s.Registry.Get(resolved)
 	if !ok {
 		provider.WriteError(w, http.StatusNotFound, fmt.Sprintf("model %q not found; see GET /v1/models", model))
 		return
@@ -373,7 +538,8 @@ func (s *Server) handleImages(w http.ResponseWriter, r *http.Request) {
 	if !checkModelAccess(w, r, model) {
 		return
 	}
-	p, ok := s.Registry.Get(model)
+	resolved := s.resolveModelAlias(model)
+	p, ok := s.Registry.Get(resolved)
 	if !ok {
 		provider.WriteError(w, http.StatusBadRequest, fmt.Sprintf("unknown model %q; see GET /v1/models", model))
 		return
@@ -395,6 +561,7 @@ func (s *Server) handleSystemOne(w http.ResponseWriter, r *http.Request) {
 			model = p.Info().ID
 		}
 	} else {
+		model = s.resolveModelAlias(model)
 		p, ok = s.Registry.Get(model)
 	}
 	if !ok {

@@ -11,7 +11,7 @@ import (
 func TestTrackerPersistenceReplayAndPrometheus(t *testing.T) {
 	logPath := filepath.Join(t.TempDir(), "usage.jsonl")
 	var notified int64
-	tr, err := NewTracker(logPath, func(_ string, total int64) { notified += total })
+	tr, err := NewTracker(logPath, nil, func(_, _ string, total int64, _ float64) { notified += total })
 	if err != nil {
 		t.Fatalf("NewTracker: %v", err)
 	}
@@ -42,7 +42,7 @@ func TestTrackerPersistenceReplayAndPrometheus(t *testing.T) {
 	}
 
 	// Re-open tracker and verify replay restores totals.
-	tr2, err := NewTracker(logPath, nil)
+	tr2, err := NewTracker(logPath, nil, nil)
 	if err != nil {
 		t.Fatalf("replay NewTracker: %v", err)
 	}

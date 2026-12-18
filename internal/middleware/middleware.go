@@ -131,10 +131,15 @@ func VirtualKeyAuth(mgr *auth.Manager) Middleware {
 					writeAuthError(w, http.StatusTooManyRequests, "rate_limit_error", err.Error())
 				case errors.Is(err, auth.ErrBudgetExceeded):
 					writeAuthError(w, http.StatusPaymentRequired, "budget_exceeded_error", err.Error())
+				case errors.Is(err, auth.ErrKeyExpired):
+					writeAuthError(w, http.StatusUnauthorized, "authentication_error", err.Error())
 				default:
 					writeAuthError(w, http.StatusUnauthorized, "authentication_error", "unauthorized")
 				}
 				return
+			}
+			if principal != nil && principal.BudgetWarning {
+				w.Header().Set("X-AI-Gateway-Budget-Warning", "true")
 			}
 			next.ServeHTTP(w, r.WithContext(auth.WithPrincipal(r.Context(), principal)))
 		})

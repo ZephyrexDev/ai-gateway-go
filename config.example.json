@@ -22,6 +22,34 @@
   "usage": {
     "log_path": "/var/lib/ai-gateway/usage.jsonl"
   },
+  "customers": [
+    {
+      "id": "zephyrex",
+      "name": "Zephyrex",
+      "markup_pct": 0,
+      "monthly_budget_usd": 0
+    },
+    {
+      "id": "globex",
+      "name": "Globex Corp",
+      "markup_pct": 25.0,
+      "monthly_budget_usd": 100.0,
+      "soft_budget_pct": 80.0,
+      "hard_cap": true,
+      "billing_cycle_day": 1
+    }
+  ],
+  "pricing": {
+    "qwen-*": { "input_per_1m_usd": 0.40, "cached_input_per_1m_usd": 0.10, "output_per_1m_usd": 1.20 },
+    "sdxl-*": { "image_usd": 0.02, "retail_image_usd": 0.04 },
+    "nextcloud": { "mcp_call_usd": 0.0005 }
+  },
+  "model_aliases": {
+    "smart": "qwen-72gb"
+  },
+  "fallback_models": {
+    "qwen-72gb": ["liquid-d1"]
+  },
   "default_image_model": "sdxl-default",
   "workflows_dir": "workflows",
   "models": {

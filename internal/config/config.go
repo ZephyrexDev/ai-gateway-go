@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/JamesonRGrieve/ai-gateway-go/internal/auth"
+	"github.com/JamesonRGrieve/ai-gateway-go/internal/billing"
 	"github.com/JamesonRGrieve/ai-gateway-go/internal/pool"
 )
 
@@ -390,14 +391,18 @@ type MCPConfig struct {
 
 // GatewayConfig is the top-level ai-gateway-go configuration.
 type GatewayConfig struct {
-	Server       ServerConfig           `json:"server,omitempty"`
-	Auth         AuthConfig             `json:"auth,omitempty"`
-	Usage        UsageConfig            `json:"usage,omitempty"`
-	DefaultImage string                 `json:"default_image_model,omitempty"`
-	WorkflowsDir string                 `json:"workflows_dir,omitempty"`
-	Models       map[string]ModelConfig `json:"models,omitempty"`
-	MCP          MCPConfig              `json:"mcp,omitempty"`
-	BaseDir      string                 `json:"-"` // directory of the loaded config file
+	Server         ServerConfig                  `json:"server,omitempty"`
+	Auth           AuthConfig                    `json:"auth,omitempty"`
+	Usage          UsageConfig                   `json:"usage,omitempty"`
+	Customers      []billing.CustomerConfig      `json:"customers,omitempty"`
+	Pricing        map[string]billing.ModelPrice `json:"pricing,omitempty"`
+	ModelAliases   map[string]string             `json:"model_aliases,omitempty"`
+	FallbackModels map[string][]string           `json:"fallback_models,omitempty"`
+	DefaultImage   string                        `json:"default_image_model,omitempty"`
+	WorkflowsDir   string                        `json:"workflows_dir,omitempty"`
+	Models         map[string]ModelConfig        `json:"models,omitempty"`
+	MCP            MCPConfig                     `json:"mcp,omitempty"`
+	BaseDir        string                        `json:"-"` // directory of the loaded config file
 }
 
 // DefaultToon returns the global TOON default (true if unset).

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-// Package auth implements Bifrost-style virtual API keys with model & MCP
-// scoping, sliding-window RPM/TPM rate limiting, cumulative token budgets,
-// and admin key authentication.
+// Package auth implements Bifrost/LiteLLM-style virtual API keys with model &
+// MCP scoping, sliding-window RPM/TPM rate limiting, cumulative token & USD
+// spend budgets (per-key and per-customer), key expiry, and admin auth.
 package auth
 
 import (
@@ -17,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/JamesonRGrieve/ai-gateway-go/internal/billing"
 )
 
 type ctxKey string
@@ -26,40 +28,51 @@ const principalKey ctxKey = "auth_principal"
 var (
 	// ErrUnauthorized is returned when a Bearer token is missing or unrecognized.
 	ErrUnauthorized = errors.New("unauthorized")
+	// ErrKeyExpired is returned when a virtual key's expires_at timestamp has passed.
+	ErrKeyExpired = errors.New("virtual key expired")
 	// ErrForbidden is returned when a key is not permitted to access a model/service/target.
 	ErrForbidden = errors.New("forbidden")
 	// ErrRateLimited is returned when a key exceeds its RPM or TPM limit.
 	ErrRateLimited = errors.New("rate limit exceeded")
-	// ErrBudgetExceeded is returned when a key exceeds its cumulative token budget.
-	ErrBudgetExceeded = errors.New("token budget exceeded")
+	// ErrBudgetExceeded is returned when a key or customer exceeds its token or USD budget.
+	ErrBudgetExceeded = errors.New("budget exceeded")
 )
 
 // KeySpec configures one named virtual API key (secret-free in config).
 type KeySpec struct {
-	ID                 string   `json:"id"`
-	KeyEnv             string   `json:"key_env,omitempty"`
-	KeySHA256          string   `json:"key_sha256,omitempty"`
-	Client             string   `json:"client,omitempty"`
-	AllowedModels      []string `json:"allowed_models,omitempty"`
-	AllowedMCPServices []string `json:"allowed_mcp_services,omitempty"`
-	AllowedMCPTargets  []string `json:"allowed_mcp_targets,omitempty"`
-	RPMLimit           int      `json:"rpm_limit,omitempty"`
-	TPMLimit           int64    `json:"tpm_limit,omitempty"`
-	MaxTokensBudget    int64    `json:"max_tokens_budget,omitempty"`
-	Disabled           bool     `json:"disabled,omitempty"`
+	ID                 string            `json:"id"`
+	KeyEnv             string            `json:"key_env,omitempty"`
+	KeySHA256          string            `json:"key_sha256,omitempty"`
+	Client             string            `json:"client,omitempty"`
+	Team               string            `json:"team,omitempty"`
+	Tags               map[string]string `json:"tags,omitempty"`
+	ExpiresAt          string            `json:"expires_at,omitempty"` // optional RFC3339 timestamp
+	AllowedModels      []string          `json:"allowed_models,omitempty"`
+	AllowedMCPServices []string          `json:"allowed_mcp_services,omitempty"`
+	AllowedMCPTargets  []string          `json:"allowed_mcp_targets,omitempty"`
+	RPMLimit           int               `json:"rpm_limit,omitempty"`
+	TPMLimit           int64             `json:"tpm_limit,omitempty"`
+	MaxTokensBudget    int64             `json:"max_tokens_budget,omitempty"`
+	MaxSpendUSD        float64           `json:"max_spend_usd,omitempty"`
+	Disabled           bool              `json:"disabled,omitempty"`
 }
 
 // Principal is the authenticated caller attached to a request context.
 type Principal struct {
-	KeyID              string   `json:"id"`
-	Client             string   `json:"client,omitempty"`
-	AllowedModels      []string `json:"allowed_models,omitempty"`
-	AllowedMCPServices []string `json:"allowed_mcp_services,omitempty"`
-	AllowedMCPTargets  []string `json:"allowed_mcp_targets,omitempty"`
-	RPMLimit           int      `json:"rpm_limit,omitempty"`
-	TPMLimit           int64    `json:"tpm_limit,omitempty"`
-	MaxTokensBudget    int64    `json:"max_tokens_budget,omitempty"`
-	Disabled           bool     `json:"disabled,omitempty"`
+	KeyID              string            `json:"id"`
+	Client             string            `json:"client,omitempty"`
+	Team               string            `json:"team,omitempty"`
+	Tags               map[string]string `json:"tags,omitempty"`
+	ExpiresAt          string            `json:"expires_at,omitempty"`
+	AllowedModels      []string          `json:"allowed_models,omitempty"`
+	AllowedMCPServices []string          `json:"allowed_mcp_services,omitempty"`
+	AllowedMCPTargets  []string          `json:"allowed_mcp_targets,omitempty"`
+	RPMLimit           int               `json:"rpm_limit,omitempty"`
+	TPMLimit           int64             `json:"tpm_limit,omitempty"`
+	MaxTokensBudget    int64             `json:"max_tokens_budget,omitempty"`
+	MaxSpendUSD        float64           `json:"max_spend_usd,omitempty"`
+	Disabled           bool              `json:"disabled,omitempty"`
+	BudgetWarning      bool              `json:"budget_warning,omitempty"`
 }
 
 // WithPrincipal attaches p to ctx.
@@ -90,8 +103,6 @@ func (p *Principal) AllowsMCPService(serviceName string) bool {
 }
 
 // AllowsMCPTarget reports whether p may route to a resolved "client.site" target.
-// Patterns support exact match ("zephyrex.house"), client match ("zephyrex"),
-// or client wildcard ("zephyrex.*").
 func (p *Principal) AllowsMCPTarget(canonicalTarget string) bool {
 	if p == nil || len(p.AllowedMCPTargets) == 0 {
 		return true
@@ -132,11 +143,13 @@ type keyEntry struct {
 	principal Principal
 	hash      [32]byte
 	hasHash   bool
+	expiresAt time.Time
 
 	mu          sync.Mutex
 	reqTimes    []time.Time
 	tokenEvents []tokenEvent
 	totalTokens int64
+	totalSpend  float64
 }
 
 func hashSecret(secret string) [32]byte {
@@ -144,9 +157,15 @@ func hashSecret(secret string) [32]byte {
 }
 
 func (e *keyEntry) checkAndRecordRequest(now time.Time) error {
+	if !e.expiresAt.IsZero() && now.After(e.expiresAt) {
+		return ErrKeyExpired
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.principal.MaxTokensBudget > 0 && e.totalTokens >= e.principal.MaxTokensBudget {
+		return ErrBudgetExceeded
+	}
+	if e.principal.MaxSpendUSD > 0 && e.totalSpend >= e.principal.MaxSpendUSD {
 		return ErrBudgetExceeded
 	}
 	cutoff := now.Add(-time.Minute)
@@ -180,32 +199,56 @@ func (e *keyEntry) checkAndRecordRequest(now time.Time) error {
 	return nil
 }
 
-func (e *keyEntry) recordTokens(now time.Time, tokens int64) {
-	if tokens <= 0 {
-		return
-	}
+func (e *keyEntry) recordUsage(now time.Time, tokens int64, billableUSD float64) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.totalTokens += tokens
-	if e.principal.TPMLimit > 0 {
-		e.tokenEvents = append(e.tokenEvents, tokenEvent{at: now, tokens: tokens})
+	if tokens > 0 {
+		e.totalTokens += tokens
+		if e.principal.TPMLimit > 0 {
+			e.tokenEvents = append(e.tokenEvents, tokenEvent{at: now, tokens: tokens})
+		}
+	}
+	if billableUSD > 0 {
+		e.totalSpend += billableUSD
 	}
 }
 
-// Manager holds active virtual keys, rate-limit windows, and the optional admin key.
+// Manager holds active virtual keys, rate-limit windows, customer budgets, and admin key.
 type Manager struct {
-	mu           sync.RWMutex
-	entries      map[string]*keyEntry
-	adminHash    [32]byte
-	hasAdminHash bool
+	mu            sync.RWMutex
+	entries       map[string]*keyEntry
+	customers     map[string]billing.CustomerConfig
+	customerSpend map[string]float64
+	adminHash     [32]byte
+	hasAdminHash  bool
 }
 
-// NewManager builds a Manager from structured KeySpecs, legacy flat VirtualKeysEnv, and AdminKeyEnv.
-func NewManager(specs []KeySpec, legacyEnv []string, adminKeyEnv string, getenv func(string) string) (*Manager, error) {
+// NewManager builds a Manager from structured KeySpecs, legacy flat VirtualKeysEnv,
+// customer budget policies, and AdminKeyEnv.
+func NewManager(
+	specs []KeySpec,
+	legacyEnv []string,
+	adminKeyEnv string,
+	customers []billing.CustomerConfig,
+	getenv func(string) string,
+) (*Manager, error) {
 	if getenv == nil {
 		getenv = os.Getenv
 	}
-	m := &Manager{entries: make(map[string]*keyEntry)}
+	m := &Manager{
+		entries:       make(map[string]*keyEntry),
+		customers:     make(map[string]billing.CustomerConfig, len(customers)),
+		customerSpend: make(map[string]float64, len(customers)),
+	}
+	for _, c := range customers {
+		if c.ID == "" {
+			continue
+		}
+		if c.SoftBudgetPct <= 0 {
+			c.SoftBudgetPct = 80
+		}
+		m.customers[c.ID] = c
+	}
 
 	if adminKeyEnv != "" {
 		if tok := strings.TrimSpace(getenv(adminKeyEnv)); tok != "" {
@@ -237,18 +280,38 @@ func (m *Manager) addLocked(s KeySpec, getenv func(string) string) error {
 	if strings.TrimSpace(s.ID) == "" {
 		return errors.New("virtual key requires non-empty id")
 	}
+	var exp time.Time
+	if strings.TrimSpace(s.ExpiresAt) != "" {
+		parsed, err := time.Parse(time.RFC3339, strings.TrimSpace(s.ExpiresAt))
+		if err != nil {
+			return fmt.Errorf("virtual key %q: invalid expires_at %q: %w", s.ID, s.ExpiresAt, err)
+		}
+		exp = parsed
+	}
+	var tags map[string]string
+	if len(s.Tags) > 0 {
+		tags = make(map[string]string, len(s.Tags))
+		for k, v := range s.Tags {
+			tags[k] = v
+		}
+	}
 	e := &keyEntry{
 		principal: Principal{
 			KeyID:              s.ID,
 			Client:             s.Client,
+			Team:               s.Team,
+			Tags:               tags,
+			ExpiresAt:          s.ExpiresAt,
 			AllowedModels:      append([]string(nil), s.AllowedModels...),
 			AllowedMCPServices: append([]string(nil), s.AllowedMCPServices...),
 			AllowedMCPTargets:  append([]string(nil), s.AllowedMCPTargets...),
 			RPMLimit:           s.RPMLimit,
 			TPMLimit:           s.TPMLimit,
 			MaxTokensBudget:    s.MaxTokensBudget,
+			MaxSpendUSD:        s.MaxSpendUSD,
 			Disabled:           s.Disabled,
 		},
+		expiresAt: exp,
 	}
 	if s.KeySHA256 != "" {
 		raw, err := hex.DecodeString(strings.TrimSpace(s.KeySHA256))
@@ -269,23 +332,14 @@ func (m *Manager) addLocked(s KeySpec, getenv func(string) string) error {
 	return nil
 }
 
-// Enabled reports whether at least one virtual key is active (enforcing auth).
+// Enabled reports whether at least one virtual key is active.
 func (m *Manager) Enabled() bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return len(m.entries) > 0
 }
 
-// HasAdminKey reports whether an admin key is configured.
-func (m *Manager) HasAdminKey() bool {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.hasAdminHash
-}
-
 // AuthenticateAdmin verifies a Bearer token against the configured admin key.
-// If no admin key is configured and no virtual keys exist, admin is open on loopback;
-// if virtual keys exist without an admin key, admin endpoints return unauthorized.
 func (m *Manager) AuthenticateAdmin(bearer string) bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -296,7 +350,8 @@ func (m *Manager) AuthenticateAdmin(bearer string) bool {
 	return subtle.ConstantTimeCompare(h[:], m.adminHash[:]) == 1
 }
 
-// Authenticate verifies a Bearer token, checks RPM/TPM/budget, and returns the Principal.
+// Authenticate verifies a Bearer token, checks expiry, RPM/TPM, key & customer
+// budgets, and returns the Principal.
 func (m *Manager) Authenticate(bearer string) (*Principal, error) {
 	m.mu.RLock()
 	if len(m.entries) == 0 {
@@ -314,45 +369,67 @@ func (m *Manager) Authenticate(bearer string) (*Principal, error) {
 			break
 		}
 	}
+	var custCfg billing.CustomerConfig
+	var hasCust bool
+	var custSpent float64
+	if matched != nil && matched.principal.Client != "" {
+		custCfg, hasCust = m.customers[matched.principal.Client]
+		custSpent = m.customerSpend[matched.principal.Client]
+	}
 	m.mu.RUnlock()
 
 	if matched == nil {
 		return nil, ErrUnauthorized
 	}
+	if hasCust && custCfg.MonthlyBudgetUSD > 0 && custCfg.HardCap && custSpent >= custCfg.MonthlyBudgetUSD {
+		return nil, fmt.Errorf("%w: customer %q reached monthly budget $%.2f", ErrBudgetExceeded, custCfg.ID, custCfg.MonthlyBudgetUSD)
+	}
 	if err := matched.checkAndRecordRequest(time.Now()); err != nil {
 		return nil, err
 	}
 	pCopy := matched.principal
+	if hasCust && custCfg.MonthlyBudgetUSD > 0 && custSpent >= custCfg.MonthlyBudgetUSD*(custCfg.SoftBudgetPct/100.0) {
+		pCopy.BudgetWarning = true
+	}
 	return &pCopy, nil
 }
 
-// RecordTokens updates a key's TPM window and cumulative budget counter.
-func (m *Manager) RecordTokens(keyID string, tokens int64) {
-	if keyID == "" || tokens <= 0 {
+// RecordUsage updates a key's TPM window, cumulative token/spend budgets, and customer monthly spend.
+func (m *Manager) RecordUsage(keyID, clientID string, tokens int64, billableUSD float64) {
+	if keyID == "" && clientID == "" {
 		return
 	}
-	m.mu.RLock()
+	m.mu.Lock()
 	e := m.entries[keyID]
-	m.mu.RUnlock()
+	if clientID != "" && billableUSD > 0 {
+		m.customerSpend[clientID] += billableUSD
+	}
+	m.mu.Unlock()
 	if e != nil {
-		e.recordTokens(time.Now(), tokens)
+		e.recordUsage(time.Now(), tokens, billableUSD)
 	}
 }
 
-// SeedTotalTokens initializes a key's cumulative token count from a durable usage ledger.
-func (m *Manager) SeedTotalTokens(totals map[string]int64) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	for id, total := range totals {
-		if e, ok := m.entries[id]; ok {
-			e.mu.Lock()
-			e.totalTokens = total
-			e.mu.Unlock()
+// SeedTotals initializes cumulative token and USD spend counters from a durable ledger.
+func (m *Manager) SeedTotals(keyTokens map[string]int64, keySpend, customerCycleSpend map[string]float64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id, e := range m.entries {
+		e.mu.Lock()
+		if tok, ok := keyTokens[id]; ok {
+			e.totalTokens = tok
 		}
+		if sp, ok := keySpend[id]; ok {
+			e.totalSpend = sp
+		}
+		e.mu.Unlock()
+	}
+	for cid, sp := range customerCycleSpend {
+		m.customerSpend[cid] = sp
 	}
 }
 
-// UpsertKey registers or replaces a virtual key at runtime (for POST /admin/keys).
+// UpsertKey registers or replaces a virtual key at runtime.
 func (m *Manager) UpsertKey(spec KeySpec, rawSecret string) error {
 	if rawSecret != "" && spec.KeySHA256 == "" {
 		sum := hashSecret(rawSecret)
@@ -363,7 +440,7 @@ func (m *Manager) UpsertKey(spec KeySpec, rawSecret string) error {
 	return m.addLocked(spec, os.Getenv)
 }
 
-// DeleteKey removes a virtual key by ID at runtime (for DELETE /admin/keys/{id}).
+// DeleteKey removes a virtual key by ID at runtime.
 func (m *Manager) DeleteKey(id string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()

@@ -52,15 +52,20 @@ func (r *Router) recordMCP(ctx context.Context, service, toolName, target, upURL
 	if r.tracker == nil {
 		return
 	}
-	var keyID, client string
+	var keyID, client, team string
+	var tags map[string]string
 	if p := auth.FromContext(ctx); p != nil {
 		keyID = p.KeyID
 		client = p.Client
+		team = p.Team
+		tags = p.Tags
 	}
 	r.tracker.Record(usage.Record{
 		RequestID:      middleware.RequestIDFromContext(ctx),
 		KeyID:          keyID,
 		Client:         client,
+		Team:           team,
+		Tags:           tags,
 		Kind:           "mcp",
 		ModelOrService: service,
 		ToolName:       toolName,

@@ -107,7 +107,7 @@ func TestOpenAICompatFailoverAndUsageTracking(t *testing.T) {
 	}))
 	defer fallback.Close()
 
-	tr, _ := usage.NewTracker("", nil)
+	tr, _ := usage.NewTracker("", nil, nil)
 	p, err := NewOpenAICompat("qwen-72gb", config.ModelConfig{
 		Kind: "openai",
 		Spec: pool.Spec{

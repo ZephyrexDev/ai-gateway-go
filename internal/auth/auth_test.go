@@ -23,7 +23,7 @@ func TestVirtualKeyACLsRateLimitsAndBudget(t *testing.T) {
 			RPMLimit:           2,
 			MaxTokensBudget:    100,
 		},
-	}, nil, "ADMIN_TOK", func(k string) string { return env[k] })
+	}, nil, "ADMIN_TOK", nil, func(k string) string { return env[k] })
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
@@ -55,7 +55,7 @@ func TestVirtualKeyACLsRateLimitsAndBudget(t *testing.T) {
 	}
 
 	// Recording tokens past MaxTokensBudget triggers ErrBudgetExceeded.
-	mgr.RecordTokens("zephyrex-agent", 100)
+	mgr.RecordUsage("zephyrex-agent", "zephyrex", 100, 0)
 	if _, err := mgr.Authenticate("sk-zeph-123"); !errors.Is(err, ErrBudgetExceeded) {
 		t.Fatalf("expected ErrBudgetExceeded, got %v", err)
 	}

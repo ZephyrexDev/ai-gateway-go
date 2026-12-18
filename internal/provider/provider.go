@@ -73,20 +73,25 @@ func (b BaseProvider) HandleSystemOne(w http.ResponseWriter, _ *http.Request, _ 
 	WriteError(w, http.StatusBadRequest, fmt.Sprintf("model %q (%s) does not support /v1/systemone", b.Model.ID, b.Model.Kind))
 }
 
-// RecordUsage emits a usage.Record if Tracker is configured.
-func (b BaseProvider) RecordUsage(ctx context.Context, kind, upstreamURL string, status int, start time.Time, promptTok, compTok, totalTok, images int64) {
+// RecordUsage emits a usage.Record if Tracker is configured and returns the computed Charge.
+func (b BaseProvider) RecordUsage(ctx context.Context, kind, upstreamURL string, status int, start time.Time, promptTok, compTok, totalTok, images int64) float64 {
 	if b.Tracker == nil {
-		return
+		return 0
 	}
-	var keyID, client string
+	var keyID, client, team string
+	var tags map[string]string
 	if p := auth.FromContext(ctx); p != nil {
 		keyID = p.KeyID
 		client = p.Client
+		team = p.Team
+		tags = p.Tags
 	}
-	b.Tracker.Record(usage.Record{
+	ch := b.Tracker.Record(usage.Record{
 		RequestID:        middleware.RequestIDFromContext(ctx),
 		KeyID:            keyID,
 		Client:           client,
+		Team:             team,
+		Tags:             tags,
 		Kind:             kind,
 		ModelOrService:   b.Model.ID,
 		UpstreamURL:      upstreamURL,
@@ -97,6 +102,21 @@ func (b BaseProvider) RecordUsage(ctx context.Context, kind, upstreamURL string,
 		TotalTokens:      totalTok,
 		ImageCount:       images,
 	})
+	return ch.BillableUSD
+}
+
+// SetGatewayHeaders attaches standard routing and cost headers to w.
+func SetGatewayHeaders(w http.ResponseWriter, model, upstreamURL string, totalTokens int64, billableUSD float64) {
+	w.Header().Set("X-AI-Gateway-Model", model)
+	if upstreamURL != "" {
+		w.Header().Set("X-AI-Gateway-Upstream", upstreamURL)
+	}
+	if totalTokens > 0 {
+		w.Header().Set("X-AI-Gateway-Tokens", fmt.Sprintf("%d", totalTokens))
+	}
+	if billableUSD > 0 {
+		w.Header().Set("X-AI-Gateway-Cost-USD", fmt.Sprintf("%.6f", billableUSD))
+	}
 }
 
 // Registry maps public model IDs to their Provider implementations.

@@ -183,7 +183,8 @@ func (o *OpenAICompat) forward(w http.ResponseWriter, r *http.Request, kind, pat
 		done()
 
 		pt, ctTok, tt := usage.ExtractOpenAIUsage(body)
-		o.RecordUsage(r.Context(), kind, u.URL, resp.StatusCode, start, pt, ctTok, tt, 0)
+		billable := o.RecordUsage(r.Context(), kind, u.URL, resp.StatusCode, start, pt, ctTok, tt, 0)
+		SetGatewayHeaders(w, o.Model.ID, u.URL, tt, billable)
 		w.WriteHeader(resp.StatusCode)
 		_, _ = w.Write(body)
 		return
