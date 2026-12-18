@@ -37,7 +37,7 @@ func TestSystemOneDecisionViaChatAndNative(t *testing.T) {
 
 	chatBody := []byte(`{"model":"liquid-d1","messages":[{"role":"system","content":"context"},{"role":"user","content":"{\"questions\":{\"ok\":{\"type\":\"noul\"}}}"}]}`)
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(chatBody))
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/chat/completions", bytes.NewReader(chatBody))
 	so.HandleChat(rec, req, chatBody)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"liquid-d1"`) {
 		t.Fatalf("chat resp: code=%d body=%s", rec.Code, rec.Body.String())
@@ -76,7 +76,7 @@ func TestComfyUIImageGeneration(t *testing.T) {
 
 	body := []byte(`{"model":"sdxl","prompt":"a cat","size":"512x512"}`)
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPost, "/v1/images/generations", bytes.NewReader(body))
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/images/generations", bytes.NewReader(body))
 	c.HandleImages(rec, req, body)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("comfy resp: code=%d body=%s", rec.Code, rec.Body.String())
@@ -123,7 +123,7 @@ func TestOpenAICompatFailoverAndUsageTracking(t *testing.T) {
 
 	reqBody := []byte(`{"model":"qwen-72gb","messages":[{"role":"user","content":"hi"}]}`)
 	rec := httptest.NewRecorder()
-	p.HandleChat(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(reqBody)), reqBody)
+	p.HandleChat(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/chat/completions", bytes.NewReader(reqBody)), reqBody)
 	if rec.Code != http.StatusOK || seenModel != "qwen3.8-vllm" {
 		t.Fatalf("failover failed: code=%d seenModel=%q body=%s", rec.Code, seenModel, rec.Body.String())
 	}

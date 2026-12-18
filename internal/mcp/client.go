@@ -74,7 +74,7 @@ func (h *HTTPInvoker) rpc(
 	payload, _ := json.Marshal(reqBody)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, site.URL, bytes.NewReader(payload))
 	if err != nil {
-		return nil, sessionID, err
+		return nil, sessionID, fmt.Errorf("build mcp request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
@@ -86,9 +86,9 @@ func (h *HTTPInvoker) rpc(
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, sessionID, err
+		return nil, sessionID, fmt.Errorf("mcp %s request: %w", method, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if sid := resp.Header.Get("Mcp-Session-Id"); sid != "" {
 		sessionID = sid
@@ -111,7 +111,7 @@ func (h *HTTPInvoker) rpc(
 	} else {
 		raw, err = io.ReadAll(resp.Body)
 		if err != nil {
-			return nil, sessionID, err
+			return nil, sessionID, fmt.Errorf("read mcp %s response: %w", method, err)
 		}
 	}
 
@@ -139,7 +139,7 @@ func readLastSSEData(r io.Reader) ([]byte, error) {
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("scan mcp SSE stream: %w", err)
 	}
 	if len(last) == 0 {
 		return nil, fmt.Errorf("empty SSE stream from upstream MCP")
@@ -180,7 +180,7 @@ func (h *HTTPInvoker) ListTools(ctx context.Context, site config.MCPSiteConfig) 
 		Tools []ToolDef `json:"tools"`
 	}
 	if err := json.Unmarshal(res, &out); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("decode mcp tools/list: %w", err)
 	}
 	return out.Tools, nil
 }
@@ -210,7 +210,7 @@ func (h *HTTPInvoker) CallTool(ctx context.Context, site config.MCPSiteConfig, t
 		} `json:"content"`
 	}
 	if err := json.Unmarshal(res, &out); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("decode mcp tools/call: %w", err)
 	}
 	parts := make([]string, 0, len(out.Content))
 	for _, c := range out.Content {

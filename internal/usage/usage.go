@@ -96,11 +96,11 @@ func NewTracker(logPath string, onToken func(keyID string, totalTokens int64)) (
 			return nil, err
 		}
 		if err := os.MkdirAll(filepath.Dir(logPath), 0o750); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("create usage log dir: %w", err)
 		}
 		f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o640)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("open usage log %s: %w", logPath, err)
 		}
 		t.file = f
 	}
@@ -113,9 +113,9 @@ func (t *Tracker) replay(path string) error {
 		return nil
 	}
 	if err != nil {
-		return err
+		return fmt.Errorf("open usage ledger %s: %w", path, err)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	for sc.Scan() {
@@ -128,7 +128,10 @@ func (t *Tracker) replay(path string) error {
 			t.ingestLocked(rec)
 		}
 	}
-	return sc.Err()
+	if err := sc.Err(); err != nil {
+		return fmt.Errorf("scan usage ledger %s: %w", path, err)
+	}
+	return nil
 }
 
 func (t *Tracker) ingestLocked(r Record) {
@@ -251,7 +254,9 @@ func (t *Tracker) Close() error {
 	if t.file != nil {
 		err := t.file.Close()
 		t.file = nil
-		return err
+		if err != nil {
+			return fmt.Errorf("close usage ledger: %w", err)
+		}
 	}
 	return nil
 }

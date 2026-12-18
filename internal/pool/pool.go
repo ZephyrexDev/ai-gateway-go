@@ -291,29 +291,6 @@ func filterEligible(us []*Upstream, exclude map[*Upstream]struct{}, requireHealt
 	return out
 }
 
-func leastWeighted(us []*Upstream) *Upstream {
-	var best *Upstream
-	var bestN int64
-	tied := 0
-	for i, c := range us {
-		n := c.inFlight.Load()
-		if i == 0 {
-			best, bestN, tied = c, n, 1
-			continue
-		}
-		switch lessLoaded(n, c.Weight, bestN, best.Weight) {
-		case -1:
-			best, bestN, tied = c, n, 1
-		case 0:
-			tied++
-			if rand.IntN(tied) == 0 {
-				best, bestN = c, n
-			}
-		}
-	}
-	return best
-}
-
 func claimBelow(us []*Upstream, limit int64) *Upstream {
 	for {
 		var best *Upstream
@@ -403,7 +380,7 @@ func (p *Pool) AdmitContext(ctx context.Context, exclude map[*Upstream]struct{})
 		}
 		select {
 		case <-ctx.Done():
-			return nil, nil, ctx.Err()
+			return nil, nil, fmt.Errorf("pool wait cancelled: %w", ctx.Err())
 		case <-timer.C:
 			return nil, nil, ErrBusy
 		case <-ch:

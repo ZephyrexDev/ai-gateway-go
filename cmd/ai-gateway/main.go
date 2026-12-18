@@ -21,8 +21,12 @@ import (
 )
 
 func main() {
+	os.Exit(run(os.Args[1:]))
+}
+
+func run(rawArgs []string) int {
 	subcmd := "serve"
-	args := os.Args[1:]
+	args := rawArgs
 	if len(args) > 0 && args[0][0] != '-' {
 		subcmd = args[0]
 		args = args[1:]
@@ -36,25 +40,25 @@ func main() {
 
 	if *cfgPath == "" {
 		fmt.Fprintln(os.Stderr, "error: --config <path> (or AI_GATEWAY_CONFIG) is required")
-		os.Exit(2)
+		return 2
 	}
 
 	if subcmd == "validate" {
 		cfg, err := config.Load(*cfgPath)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
-			os.Exit(1)
+			return 1
 		}
 		cfg.Usage.LogPath = "" // validate must be read-only and never mkdir log paths
 		srv, err := gateway.New(cfg, gateway.AllEnabled())
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "invalid config: %v\n", err)
-			os.Exit(1)
+			return 1
 		}
 		_ = srv.Close()
 		fmt.Printf("ok: %d model(s), %d mcp service(s), %d mapped tool(s), %d virtual key(s)\n",
 			len(cfg.Models), len(cfg.MCP.Services), len(cfg.MCP.MappedTools), len(cfg.Auth.VirtualKeys))
-		return
+		return 0
 	}
 
 	opts := gateway.AllEnabled()
@@ -68,7 +72,7 @@ func main() {
 		opts = gateway.Options{EnableImages: true}
 	default:
 		fmt.Fprintf(os.Stderr, "unknown subcommand %q (expected: serve, mcp, llm, images, validate)\n", subcmd)
-		os.Exit(2)
+		return 2
 	}
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
@@ -77,7 +81,7 @@ func main() {
 	rel, err := gateway.NewReloadable(*cfgPath, opts)
 	if err != nil {
 		logger.Error("gateway init failed", "err", err)
-		os.Exit(1)
+		return 1
 	}
 	defer func() { _ = rel.Close() }()
 
@@ -111,7 +115,7 @@ func main() {
 
 	go func() {
 		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()
 		_ = httpSrv.Shutdown(shutdownCtx)
 	}()
@@ -126,6 +130,7 @@ func main() {
 	)
 	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		logger.Error("server error", "err", err)
-		os.Exit(1)
+		return 1
 	}
+	return 0
 }

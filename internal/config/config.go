@@ -412,7 +412,7 @@ func (g GatewayConfig) DefaultToon() bool {
 func Load(path string) (*GatewayConfig, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("read config %s: %w", path, err)
 	}
 	cfg, err := Parse(raw, filepath.Dir(path))
 	if err != nil {
@@ -425,7 +425,7 @@ func Load(path string) (*GatewayConfig, error) {
 func Parse(raw []byte, baseDir string) (*GatewayConfig, error) {
 	var cfg GatewayConfig
 	if err := json.Unmarshal(raw, &cfg); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("decode config JSON: %w", err)
 	}
 	cfg.BaseDir = baseDir
 	if cfg.Server.Addr == "" {

@@ -56,7 +56,7 @@ func NewComfyUI(name string, m config.ModelConfig, baseDir, workflowsDir string,
 	}
 	p, err := pool.New(spec)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("comfyui pool: %w", err)
 	}
 	if strings.TrimSpace(m.Workflow) == "" {
 		return nil, fmt.Errorf("comfyui model %q requires workflow", name)
@@ -195,22 +195,24 @@ func (c *ComfyUI) comfyDo(ctx context.Context, baseURL, method, path string, bod
 	}
 	req, err := http.NewRequestWithContext(ctx, method, baseURL+path, rdr)
 	if err != nil {
-		return err
+		return fmt.Errorf("build comfyui request: %w", err)
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return err
+		return fmt.Errorf("comfyui %s %s: %w", method, path, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	data, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode >= 300 {
 		return fmt.Errorf("comfyui %s %s -> %d: %s", method, path, resp.StatusCode, truncate(string(data), 300))
 	}
 	if out != nil {
-		return json.Unmarshal(data, out)
+		if err := json.Unmarshal(data, out); err != nil {
+			return fmt.Errorf("decode comfyui %s response: %w", path, err)
+		}
 	}
 	return nil
 }
@@ -219,17 +221,21 @@ func (c *ComfyUI) comfyView(ctx context.Context, baseURL, filename, subfolder, f
 	q := url.Values{"filename": {filename}, "subfolder": {subfolder}, "type": {ftype}}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/view?"+q.Encode(), nil)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("build comfyui /view request: %w", err)
 	}
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("comfyui /view request: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("comfyui /view -> %d", resp.StatusCode)
 	}
-	return io.ReadAll(resp.Body)
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("read comfyui /view body: %w", err)
+	}
+	return data, nil
 }
 
 func (c *ComfyUI) waitForOutputs(ctx context.Context, baseURL, promptID string) (map[string]any, error) {
@@ -246,7 +252,7 @@ func (c *ComfyUI) waitForOutputs(ctx context.Context, baseURL, promptID string) 
 		}
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, fmt.Errorf("comfyui poll cancelled: %w", ctx.Err())
 		case <-time.After(c.pollEvery):
 		}
 	}
@@ -272,7 +278,7 @@ func (c *ComfyUI) runOne(ctx context.Context, g map[string]any) ([][]byte, strin
 	for range maxAttempts {
 		u, done, err := c.pool.AdmitContext(ctx, tried)
 		if err != nil {
-			return nil, lastURL, err
+			return nil, lastURL, fmt.Errorf("comfyui admit: %w", err)
 		}
 		tried[u] = struct{}{}
 		lastURL = u.URL

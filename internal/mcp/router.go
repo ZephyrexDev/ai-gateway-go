@@ -160,7 +160,7 @@ func (r *Router) ListServiceTools(ctx context.Context, serviceName string) ([]To
 	}
 	raw, err := r.invoker.ListTools(ctx, svc.PrimarySite())
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("list tools for %q: %w", serviceName, err)
 	}
 
 	multi := svc.IsMultiTarget()
@@ -267,7 +267,7 @@ func (r *Router) CallServiceTool(ctx context.Context, serviceName, toolName stri
 	canonicalTarget, site, err := svc.Resolve(target)
 	if err != nil {
 		r.recordMCP(ctx, serviceName, toolName, target, "", 400, start)
-		return nil, err
+		return nil, fmt.Errorf("resolve target for %q: %w", serviceName, err)
 	}
 	if !p.AllowsMCPTarget(canonicalTarget) {
 		r.recordMCP(ctx, serviceName, toolName, canonicalTarget, site.URL, 403, start)
@@ -276,7 +276,7 @@ func (r *Router) CallServiceTool(ctx context.Context, serviceName, toolName stri
 	parts, err := r.invoker.CallTool(ctx, site, toolName, forwardArgs)
 	if err != nil {
 		r.recordMCP(ctx, serviceName, toolName, canonicalTarget, site.URL, 502, start)
-		return nil, err
+		return nil, fmt.Errorf("call %s/%s: %w", serviceName, toolName, err)
 	}
 	r.recordMCP(ctx, serviceName, toolName, canonicalTarget, site.URL, 200, start)
 	toonOn := svc.Toon != nil && *svc.Toon
@@ -298,7 +298,7 @@ func (r *Router) CallMappedTool(ctx context.Context, toolName string, args map[s
 	_, route, err := mt.ResolveRoute(target)
 	if err != nil {
 		r.recordMCP(ctx, "mapped", toolName, target, "", 400, start)
-		return nil, err
+		return nil, fmt.Errorf("resolve mapped route for %q: %w", toolName, err)
 	}
 	if !p.AllowsMCPService(route.Service) {
 		r.recordMCP(ctx, route.Service, toolName, target, "", 403, start)
@@ -308,7 +308,7 @@ func (r *Router) CallMappedTool(ctx context.Context, toolName string, args map[s
 	canonicalTarget, site, err := svc.Resolve(route.Target)
 	if err != nil {
 		r.recordMCP(ctx, route.Service, toolName, route.Target, "", 400, start)
-		return nil, err
+		return nil, fmt.Errorf("resolve mapped service target: %w", err)
 	}
 	if !p.AllowsMCPTarget(canonicalTarget) {
 		r.recordMCP(ctx, route.Service, toolName, canonicalTarget, site.URL, 403, start)
@@ -328,7 +328,7 @@ func (r *Router) CallMappedTool(ctx context.Context, toolName string, args map[s
 	parts, err := r.invoker.CallTool(ctx, site, route.UpstreamTool, upstreamArgs)
 	if err != nil {
 		r.recordMCP(ctx, route.Service, toolName, canonicalTarget, site.URL, 502, start)
-		return nil, err
+		return nil, fmt.Errorf("call mapped tool %s -> %s: %w", toolName, route.UpstreamTool, err)
 	}
 	r.recordMCP(ctx, route.Service, toolName, canonicalTarget, site.URL, 200, start)
 	toonOn := svc.Toon != nil && *svc.Toon

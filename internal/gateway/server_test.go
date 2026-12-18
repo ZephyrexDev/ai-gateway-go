@@ -67,20 +67,20 @@ func TestGatewayAuthACLsAdminUsageAndHotReload(t *testing.T) {
 
 	// /health bypasses auth.
 	rec := httptest.NewRecorder()
-	rel.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
+	rel.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/health", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("health: %d", rec.Code)
 	}
 
 	// Unauthenticated /v1/models -> 401.
 	rec = httptest.NewRecorder()
-	rel.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
+	rel.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/models", nil))
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401, got %d", rec.Code)
 	}
 
 	// Scoped key sees only allowed models on /v1/models and gets 403 on restricted model.
-	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/models", nil)
 	req.Header.Set("Authorization", "Bearer user-tok")
 	rec = httptest.NewRecorder()
 	rel.ServeHTTP(rec, req)
@@ -88,7 +88,7 @@ func TestGatewayAuthACLsAdminUsageAndHotReload(t *testing.T) {
 		t.Fatalf("scoped models: code=%d body=%s", rec.Code, rec.Body.String())
 	}
 
-	req = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader([]byte(`{"model":"restricted","messages":[]}`)))
+	req = httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/chat/completions", bytes.NewReader([]byte(`{"model":"restricted","messages":[]}`)))
 	req.Header.Set("Authorization", "Bearer user-tok")
 	rec = httptest.NewRecorder()
 	rel.ServeHTTP(rec, req)
@@ -97,7 +97,7 @@ func TestGatewayAuthACLsAdminUsageAndHotReload(t *testing.T) {
 	}
 
 	// Allowed chat call succeeds and records 15 tokens under key "openwebui".
-	req = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader([]byte(`{"model":"qwen-local","messages":[]}`)))
+	req = httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/chat/completions", bytes.NewReader([]byte(`{"model":"qwen-local","messages":[]}`)))
 	req.Header.Set("Authorization", "Bearer user-tok")
 	rec = httptest.NewRecorder()
 	rel.ServeHTTP(rec, req)
@@ -107,11 +107,11 @@ func TestGatewayAuthACLsAdminUsageAndHotReload(t *testing.T) {
 
 	// Admin /admin/usage requires admin key and reports 15 tokens for openwebui.
 	rec = httptest.NewRecorder()
-	rel.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/usage", nil))
+	rel.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/admin/usage", nil))
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 on admin without key, got %d", rec.Code)
 	}
-	req = httptest.NewRequest(http.MethodGet, "/admin/usage?key_id=openwebui", nil)
+	req = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/admin/usage?key_id=openwebui", nil)
 	req.Header.Set("Authorization", "Bearer admin-tok")
 	rec = httptest.NewRecorder()
 	rel.ServeHTTP(rec, req)
@@ -121,21 +121,21 @@ func TestGatewayAuthACLsAdminUsageAndHotReload(t *testing.T) {
 
 	// Prometheus /metrics exposes counters and pool gauges.
 	rec = httptest.NewRecorder()
-	rel.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	rel.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "ai_gateway_pool_in_flight") {
 		t.Fatalf("metrics: code=%d body=%s", rec.Code, rec.Body.String())
 	}
 
 	// Hot reload adds a new model cleanly via POST /admin/reload.
 	writeCfg("qwen-72gb")
-	req = httptest.NewRequest(http.MethodPost, "/admin/reload", nil)
+	req = httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/admin/reload", nil)
 	req.Header.Set("Authorization", "Bearer admin-tok")
 	rec = httptest.NewRecorder()
 	rel.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("reload: code=%d body=%s", rec.Code, rec.Body.String())
 	}
-	req = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	req = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/models", nil)
 	req.Header.Set("Authorization", "Bearer user-tok")
 	rec = httptest.NewRecorder()
 	rel.ServeHTTP(rec, req)

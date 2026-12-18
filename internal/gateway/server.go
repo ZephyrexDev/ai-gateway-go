@@ -56,18 +56,18 @@ type Server struct {
 func New(cfg *config.GatewayConfig, opts Options) (*Server, error) {
 	authMgr, err := auth.NewManager(cfg.Auth.VirtualKeys, cfg.Auth.VirtualKeysEnv, cfg.Auth.AdminKeyEnv, nil)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("init auth manager: %w", err)
 	}
 	tracker, err := usage.NewTracker(cfg.Usage.LogPath, authMgr.RecordTokens)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("init usage tracker: %w", err)
 	}
 	authMgr.SeedTotalTokens(tracker.KeyTokenTotals())
 
 	reg, err := provider.BuildRegistry(cfg, opts.HTTPClient, tracker)
 	if err != nil {
 		_ = tracker.Close()
-		return nil, err
+		return nil, fmt.Errorf("build provider registry: %w", err)
 	}
 	mcpRouter := mcp.NewRouter(cfg.MCP, cfg.DefaultToon(), opts.MCPInvoker, tracker)
 
@@ -123,7 +123,9 @@ func New(cfg *config.GatewayConfig, opts Options) (*Server, error) {
 // Close releases resources held by Server (such as the usage JSONL file).
 func (s *Server) Close() error {
 	if s.Tracker != nil {
-		return s.Tracker.Close()
+		if err := s.Tracker.Close(); err != nil {
+			return fmt.Errorf("close tracker: %w", err)
+		}
 	}
 	return nil
 }
@@ -153,7 +155,7 @@ func (r *Reloadable) Current() *Server { return r.current.Load() }
 func (r *Reloadable) Reload() error {
 	cfg, err := config.Load(r.cfgPath)
 	if err != nil {
-		return err
+		return fmt.Errorf("reload config: %w", err)
 	}
 	next, err := New(cfg, r.opts)
 	if err != nil {
@@ -306,7 +308,7 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 func readBodyAndModel(r *http.Request) ([]byte, string, error) {
 	raw, err := io.ReadAll(r.Body)
 	if err != nil {
-		return nil, "", err
+		return nil, "", fmt.Errorf("read request body: %w", err)
 	}
 	var env struct {
 		Model string `json:"model"`

@@ -33,7 +33,7 @@ type OpenAICompat struct {
 func NewOpenAICompat(name string, m config.ModelConfig, httpClient *http.Client, tracker *usage.Tracker) (*OpenAICompat, error) {
 	p, err := pool.New(m.Spec)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("openai pool: %w", err)
 	}
 	c := httpClient
 	if c == nil {
@@ -130,7 +130,7 @@ func (o *OpenAICompat) forward(w http.ResponseWriter, r *http.Request, kind, pat
 
 		if isRetryableStatus(resp.StatusCode) && attempt+1 < maxAttempts {
 			_, _ = io.Copy(io.Discard, resp.Body)
-			resp.Body.Close()
+			_ = resp.Body.Close()
 			done()
 			o.pool.RecordFailure(u)
 			lastStatus = resp.StatusCode
@@ -172,14 +172,14 @@ func (o *OpenAICompat) forward(w http.ResponseWriter, r *http.Request, kind, pat
 					}
 				}
 			}
-			resp.Body.Close()
+			_ = resp.Body.Close()
 			done()
 			o.RecordUsage(r.Context(), kind, u.URL, resp.StatusCode, start, pt, ctTok, tt, 0)
 			return
 		}
 
 		body, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		done()
 
 		pt, ctTok, tt := usage.ExtractOpenAIUsage(body)

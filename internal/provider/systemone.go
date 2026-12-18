@@ -40,7 +40,7 @@ func NewSystemOne(name string, m config.ModelConfig, httpClient *http.Client, tr
 	}
 	p, err := pool.New(m.Spec)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("systemone pool: %w", err)
 	}
 	c := httpClient
 	if c == nil {
@@ -152,7 +152,7 @@ func (s *SystemOne) callUpstreamDecision(ctx context.Context, body map[string]an
 	for attempt := range maxAttempts {
 		u, done, err := s.pool.AdmitContext(ctx, tried)
 		if err != nil {
-			return nil, lastURL, http.StatusServiceUnavailable, err
+			return nil, lastURL, http.StatusServiceUnavailable, fmt.Errorf("systemone admit: %w", err)
 		}
 		tried[u] = struct{}{}
 		lastURL = u.URL
@@ -160,14 +160,14 @@ func (s *SystemOne) callUpstreamDecision(ctx context.Context, body map[string]an
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.URL+"/v1/systemone", bytes.NewReader(b))
 		if err != nil {
 			done()
-			return nil, u.URL, http.StatusBadGateway, err
+			return nil, u.URL, http.StatusBadGateway, fmt.Errorf("build systemone request: %w", err)
 		}
 		req.Header.Set("Content-Type", "application/json")
 		resp, err := s.client.Do(req)
 		if err != nil {
 			done()
 			if ctx.Err() != nil {
-				return nil, u.URL, http.StatusBadGateway, err
+				return nil, u.URL, http.StatusBadGateway, fmt.Errorf("systemone request cancelled: %w", err)
 			}
 			s.pool.RecordFailure(u)
 			lastErr = err
@@ -175,7 +175,7 @@ func (s *SystemOne) callUpstreamDecision(ctx context.Context, body map[string]an
 			continue
 		}
 		data, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		done()
 
 		if isRetryableStatus(resp.StatusCode) && attempt+1 < maxAttempts {
@@ -337,7 +337,7 @@ func (s *SystemOne) HandleEmbeddings(w http.ResponseWriter, r *http.Request, raw
 			continue
 		}
 		data, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		done()
 
 		if isRetryableStatus(resp.StatusCode) && attempt+1 < maxAttempts {

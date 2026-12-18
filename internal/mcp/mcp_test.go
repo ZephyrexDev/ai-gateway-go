@@ -174,7 +174,7 @@ func TestStreamableHTTPHandlerRoundTrip(t *testing.T) {
 	h := NewHandler("ai-gateway-opnsense", NewRouter(cfg.MCP, true, fake, nil), "opnsense")
 
 	body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": map[string]any{}})
-	req := httptest.NewRequest(http.MethodPost, "/opnsense/mcp", bytes.NewReader(body))
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/opnsense/mcp", bytes.NewReader(body))
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
