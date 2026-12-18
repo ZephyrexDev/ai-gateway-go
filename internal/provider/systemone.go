@@ -16,11 +16,12 @@ import (
 
 	"github.com/JamesonRGrieve/ai-gateway-go/internal/config"
 	"github.com/JamesonRGrieve/ai-gateway-go/internal/pool"
+	"github.com/JamesonRGrieve/ai-gateway-go/internal/usage"
 )
 
 // SystemOne serves llama-server decision models (/v1/systemone via chat
 // completions or natively) and llama-server embeddings (/v1/embeddings),
-// backed by a tiered Pool with max_in_flight admission control.
+// backed by a tiered Pool with failover, cooldown, and max_in_flight control.
 type SystemOne struct {
 	BaseProvider
 	kind   string
@@ -29,7 +30,7 @@ type SystemOne struct {
 }
 
 // NewSystemOne constructs a decision or embeddings provider.
-func NewSystemOne(name string, m config.ModelConfig, httpClient *http.Client) (*SystemOne, error) {
+func NewSystemOne(name string, m config.ModelConfig, httpClient *http.Client, tracker *usage.Tracker) (*SystemOne, error) {
 	kind := m.Kind
 	if kind == "" {
 		kind = "decision"
@@ -51,13 +52,17 @@ func NewSystemOne(name string, m config.ModelConfig, httpClient *http.Client) (*
 	}
 	return &SystemOne{
 		BaseProvider: BaseProvider{
-			Model: ModelInfo{ID: name, Object: "model", OwnedBy: "systemone", Kind: kind},
+			Model:   ModelInfo{ID: name, Object: "model", OwnedBy: "systemone", Kind: kind},
+			Tracker: tracker,
 		},
 		kind:   kind,
 		pool:   p,
 		client: c,
 	}, nil
 }
+
+// PoolStatus returns live upstream pool metrics.
+func (s *SystemOne) PoolStatus() []pool.UpstreamStatus { return s.pool.Status() }
 
 type chatMessage struct {
 	Role    string          `json:"role"`
@@ -136,40 +141,71 @@ func extractDecisionBody(req systemOneChatReq) (map[string]any, error) {
 	return body, nil
 }
 
-func (s *SystemOne) callUpstreamDecision(ctx context.Context, body map[string]any) (json.RawMessage, int, error) {
+func (s *SystemOne) callUpstreamDecision(ctx context.Context, body map[string]any) (json.RawMessage, string, int, error) {
 	b, _ := json.Marshal(body)
-	u, done, err := s.pool.Admit()
-	if err != nil {
-		return nil, http.StatusServiceUnavailable, err
-	}
-	defer done()
+	tried := make(map[*pool.Upstream]struct{})
+	maxAttempts := s.pool.MaxAttempts()
+	var lastErr error
+	var lastStatus int
+	var lastURL string
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.URL+"/v1/systemone", bytes.NewReader(b))
-	if err != nil {
-		return nil, http.StatusBadGateway, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := s.client.Do(req)
-	if err != nil {
-		return nil, http.StatusBadGateway, err
-	}
-	defer resp.Body.Close()
+	for attempt := range maxAttempts {
+		u, done, err := s.pool.AdmitContext(ctx, tried)
+		if err != nil {
+			return nil, lastURL, http.StatusServiceUnavailable, err
+		}
+		tried[u] = struct{}{}
+		lastURL = u.URL
 
-	data, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode >= 300 {
-		return nil, resp.StatusCode, fmt.Errorf("llama-server /v1/systemone -> %d: %s", resp.StatusCode, truncate(string(data), 400))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.URL+"/v1/systemone", bytes.NewReader(b))
+		if err != nil {
+			done()
+			return nil, u.URL, http.StatusBadGateway, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := s.client.Do(req)
+		if err != nil {
+			done()
+			if ctx.Err() != nil {
+				return nil, u.URL, http.StatusBadGateway, err
+			}
+			s.pool.RecordFailure(u)
+			lastErr = err
+			lastStatus = http.StatusBadGateway
+			continue
+		}
+		data, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		done()
+
+		if isRetryableStatus(resp.StatusCode) && attempt+1 < maxAttempts {
+			s.pool.RecordFailure(u)
+			lastStatus = resp.StatusCode
+			lastErr = fmt.Errorf("llama-server /v1/systemone -> %d: %s", resp.StatusCode, truncate(string(data), 400))
+			continue
+		}
+		if resp.StatusCode >= 300 {
+			if resp.StatusCode >= 500 {
+				s.pool.RecordFailure(u)
+			}
+			return nil, u.URL, resp.StatusCode, fmt.Errorf("llama-server /v1/systemone -> %d: %s", resp.StatusCode, truncate(string(data), 400))
+		}
+		var out map[string]any
+		if err := json.Unmarshal(data, &out); err != nil {
+			s.pool.RecordFailure(u)
+			return nil, u.URL, http.StatusBadGateway, fmt.Errorf("llama-server returned non-JSON: %s", truncate(string(data), 200))
+		}
+		s.pool.RecordSuccess(u)
+		out["model"] = s.Model.ID
+		data, _ = json.Marshal(out)
+		return data, u.URL, http.StatusOK, nil
 	}
-	var out map[string]any
-	if err := json.Unmarshal(data, &out); err != nil {
-		return nil, http.StatusBadGateway, fmt.Errorf("llama-server returned non-JSON: %s", truncate(string(data), 200))
-	}
-	out["model"] = s.Model.ID
-	data, _ = json.Marshal(out)
-	return data, http.StatusOK, nil
+	return nil, lastURL, lastStatus, lastErr
 }
 
 // HandleChat exposes decision models over OpenAI /v1/chat/completions (sync or SSE).
 func (s *SystemOne) HandleChat(w http.ResponseWriter, r *http.Request, rawBody []byte) {
+	start := time.Now()
 	if s.kind != "decision" {
 		WriteError(w, http.StatusBadRequest, fmt.Sprintf("model %q is an embeddings model; use POST /v1/embeddings", s.Model.ID))
 		return
@@ -184,18 +220,23 @@ func (s *SystemOne) HandleChat(w http.ResponseWriter, r *http.Request, rawBody [
 		WriteError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	answer, status, err := s.callUpstreamDecision(r.Context(), body)
+	answer, upURL, status, err := s.callUpstreamDecision(r.Context(), body)
 	switch {
 	case errors.Is(err, pool.ErrBusy):
+		s.RecordUsage(r.Context(), "systemone", upURL, http.StatusServiceUnavailable, start, 0, 0, 0, 0)
 		WriteBusy(w, err.Error())
 		return
 	case err != nil && r.Context().Err() != nil:
 		return
 	case err != nil:
 		slog.Error("systemone decision failed", "model", s.Model.ID, "err", err)
+		s.RecordUsage(r.Context(), "systemone", upURL, status, start, 0, 0, 0, 0)
 		WriteError(w, status, err.Error())
 		return
 	}
+
+	pt, ctTok, tt := usage.ExtractOpenAIUsage(answer)
+	s.RecordUsage(r.Context(), "systemone", upURL, http.StatusOK, start, pt, ctTok, tt, 0)
 
 	id := fmt.Sprintf("chatcmpl-so-%d", time.Now().UnixNano())
 	created := time.Now().Unix()
@@ -220,12 +261,13 @@ func (s *SystemOne) HandleChat(w http.ResponseWriter, r *http.Request, rawBody [
 			"index": 0, "finish_reason": "stop",
 			"message": map[string]any{"role": "assistant", "content": string(answer)},
 		}},
-		"usage": map[string]any{"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+		"usage": map[string]any{"prompt_tokens": pt, "completion_tokens": ctTok, "total_tokens": tt},
 	})
 }
 
 // HandleSystemOne passes native /v1/systemone payloads directly through.
 func (s *SystemOne) HandleSystemOne(w http.ResponseWriter, r *http.Request, rawBody []byte) {
+	start := time.Now()
 	if s.kind != "decision" {
 		WriteError(w, http.StatusBadRequest, fmt.Sprintf("model %q is not a decision model", s.Model.ID))
 		return
@@ -236,56 +278,87 @@ func (s *SystemOne) HandleSystemOne(w http.ResponseWriter, r *http.Request, rawB
 		return
 	}
 	delete(body, "model")
-	answer, status, err := s.callUpstreamDecision(r.Context(), body)
+	answer, upURL, status, err := s.callUpstreamDecision(r.Context(), body)
 	switch {
 	case errors.Is(err, pool.ErrBusy):
+		s.RecordUsage(r.Context(), "systemone", upURL, http.StatusServiceUnavailable, start, 0, 0, 0, 0)
 		WriteBusy(w, err.Error())
 		return
 	case err != nil && r.Context().Err() != nil:
 		return
 	case err != nil:
+		s.RecordUsage(r.Context(), "systemone", upURL, status, start, 0, 0, 0, 0)
 		WriteError(w, status, err.Error())
 		return
 	}
+	pt, ctTok, tt := usage.ExtractOpenAIUsage(answer)
+	s.RecordUsage(r.Context(), "systemone", upURL, http.StatusOK, start, pt, ctTok, tt, 0)
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write(answer)
 }
 
-// HandleEmbeddings forwards /v1/embeddings through the tiered pool and rewrites model ID.
+// HandleEmbeddings forwards /v1/embeddings through the tiered pool with failover.
 func (s *SystemOne) HandleEmbeddings(w http.ResponseWriter, r *http.Request, rawBody []byte) {
+	start := time.Now()
 	if s.kind != "embeddings" {
 		WriteError(w, http.StatusBadRequest, fmt.Sprintf("model %q is not an embeddings model", s.Model.ID))
 		return
 	}
-	u, done, err := s.pool.Admit()
-	if err != nil {
-		WriteBusy(w, err.Error())
-		return
-	}
-	defer done()
+	tried := make(map[*pool.Upstream]struct{})
+	maxAttempts := s.pool.MaxAttempts()
+	var lastErr error
+	var lastURL string
 
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, u.URL+"/v1/embeddings", bytes.NewReader(rawBody))
-	if err != nil {
-		WriteError(w, http.StatusBadGateway, err.Error())
-		return
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := s.client.Do(req)
-	if err != nil {
-		if r.Context().Err() != nil {
+	for attempt := range maxAttempts {
+		u, done, err := s.pool.AdmitContext(r.Context(), tried)
+		if err != nil {
+			s.RecordUsage(r.Context(), "embeddings", lastURL, http.StatusServiceUnavailable, start, 0, 0, 0, 0)
+			WriteBusy(w, err.Error())
 			return
 		}
-		WriteError(w, http.StatusBadGateway, err.Error())
-		return
-	}
-	defer resp.Body.Close()
+		tried[u] = struct{}{}
+		lastURL = u.URL
 
-	data, _ := io.ReadAll(resp.Body)
-	var out map[string]any
-	if resp.StatusCode >= 300 || json.Unmarshal(data, &out) != nil {
-		WriteError(w, http.StatusBadGateway, fmt.Sprintf("llama-server /v1/embeddings -> %d: %s", resp.StatusCode, truncate(string(data), 300)))
+		req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, u.URL+"/v1/embeddings", bytes.NewReader(rawBody))
+		if err != nil {
+			done()
+			lastErr = err
+			continue
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := s.client.Do(req)
+		if err != nil {
+			done()
+			if r.Context().Err() != nil {
+				return
+			}
+			s.pool.RecordFailure(u)
+			lastErr = err
+			continue
+		}
+		data, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		done()
+
+		if isRetryableStatus(resp.StatusCode) && attempt+1 < maxAttempts {
+			s.pool.RecordFailure(u)
+			lastErr = fmt.Errorf("llama-server /v1/embeddings -> %d", resp.StatusCode)
+			continue
+		}
+		var out map[string]any
+		if resp.StatusCode >= 300 || json.Unmarshal(data, &out) != nil {
+			s.pool.RecordFailure(u)
+			s.RecordUsage(r.Context(), "embeddings", u.URL, http.StatusBadGateway, start, 0, 0, 0, 0)
+			WriteError(w, http.StatusBadGateway, fmt.Sprintf("llama-server /v1/embeddings -> %d: %s", resp.StatusCode, truncate(string(data), 300)))
+			return
+		}
+		s.pool.RecordSuccess(u)
+		pt, ctTok, tt := usage.ExtractOpenAIUsage(data)
+		s.RecordUsage(r.Context(), "embeddings", u.URL, http.StatusOK, start, pt, ctTok, tt, 0)
+		out["model"] = s.Model.ID
+		WriteJSON(w, http.StatusOK, out)
 		return
 	}
-	out["model"] = s.Model.ID
-	WriteJSON(w, http.StatusOK, out)
+	s.RecordUsage(r.Context(), "embeddings", lastURL, http.StatusBadGateway, start, 0, 0, 0, 0)
+	WriteError(w, http.StatusBadGateway, fmt.Sprint(lastErr))
 }

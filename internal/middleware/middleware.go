@@ -1,21 +1,22 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 // Package middleware provides composable HTTP middleware for ai-gateway-go
-// (request IDs, structured access logging, and optional virtual API key auth),
-// leaving clean extension hooks for future rate-limiting, budgets, and OTel.
+// (request IDs, structured access logging, virtual key auth with rate-limiting
+// and budgets), leaving clean extension hooks for future OTel / caching layers.
 package middleware
 
 import (
 	"context"
 	"crypto/rand"
-	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
-	"os"
 	"strings"
 	"time"
+
+	"github.com/JamesonRGrieve/ai-gateway-go/internal/auth"
 )
 
 type ctxKey string
@@ -84,51 +85,58 @@ func Logging(logger *slog.Logger) Middleware {
 			start := time.Now()
 			rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 			next.ServeHTTP(rec, r)
+			keyID := ""
+			if p := auth.FromContext(r.Context()); p != nil {
+				keyID = p.KeyID
+			}
 			logger.Info("http",
 				"method", r.Method,
 				"path", r.URL.Path,
 				"status", rec.status,
 				"ms", time.Since(start).Milliseconds(),
+				"key_id", keyID,
 				"req_id", RequestIDFromContext(r.Context()),
 			)
 		})
 	}
 }
 
-// VirtualKeyAuth enforces Bearer token authentication when at least one key is
-// configured via env vars. /health is always exempt.
-func VirtualKeyAuth(envNames []string) Middleware {
-	var keys [][]byte
-	for _, envName := range envNames {
-		if v := strings.TrimSpace(os.Getenv(envName)); v != "" {
-			keys = append(keys, []byte(v))
-		}
-	}
-	if len(keys) == 0 {
-		return func(next http.Handler) http.Handler { return next }
-	}
+func writeAuthError(w http.ResponseWriter, status int, errType, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"error": map[string]any{"message": msg, "type": errType},
+	})
+}
+
+// VirtualKeyAuth authenticates callers against mgr, enforcing RPM/TPM limits
+// and cumulative token budgets. /health, /metrics, and /admin/* are handled separately.
+func VirtualKeyAuth(mgr *auth.Manager) Middleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/health" {
+			if r.URL.Path == "/health" || r.URL.Path == "/metrics" || strings.HasPrefix(r.URL.Path, "/admin/") {
 				next.ServeHTTP(w, r)
 				return
 			}
-			auth := r.Header.Get("Authorization")
-			tok, ok := strings.CutPrefix(auth, "Bearer ")
-			if ok {
-				tb := []byte(strings.TrimSpace(tok))
-				for _, k := range keys {
-					if subtle.ConstantTimeCompare(tb, k) == 1 {
-						next.ServeHTTP(w, r)
-						return
-					}
-				}
+			if mgr == nil || !mgr.Enabled() {
+				next.ServeHTTP(w, r)
+				return
 			}
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusUnauthorized)
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"error": map[string]any{"message": "unauthorized", "type": "authentication_error"},
-			})
+			tok, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+			principal, err := mgr.Authenticate(tok)
+			if err != nil {
+				switch {
+				case errors.Is(err, auth.ErrRateLimited):
+					w.Header().Set("Retry-After", "10")
+					writeAuthError(w, http.StatusTooManyRequests, "rate_limit_error", err.Error())
+				case errors.Is(err, auth.ErrBudgetExceeded):
+					writeAuthError(w, http.StatusPaymentRequired, "budget_exceeded_error", err.Error())
+				default:
+					writeAuthError(w, http.StatusUnauthorized, "authentication_error", "unauthorized")
+				}
+				return
+			}
+			next.ServeHTTP(w, r.WithContext(auth.WithPrincipal(r.Context(), principal)))
 		})
 	}
 }

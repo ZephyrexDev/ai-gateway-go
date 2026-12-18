@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/JamesonRGrieve/ai-gateway-go/internal/auth"
 	"github.com/JamesonRGrieve/ai-gateway-go/internal/config"
 )
 
@@ -113,7 +114,7 @@ func TestClientSiteRoutingFilteringAndMappedTools(t *testing.T) {
 			},
 		},
 	}
-	router := NewRouter(cfg.MCP, cfg.DefaultToon(), fake)
+	router := NewRouter(cfg.MCP, cfg.DefaultToon(), fake, nil)
 
 	// Filtering hides nc_shopping_list_*, keeps deck_get_boards, injects target enum.
 	ncTools, err := router.ListServiceTools(context.Background(), "nextcloud")
@@ -170,7 +171,7 @@ func TestStreamableHTTPHandlerRoundTrip(t *testing.T) {
 			"http://house/mcp": {{Name: "get_interfaces", Description: "Interfaces", InputSchema: map[string]any{}}},
 		},
 	}
-	h := NewHandler("ai-gateway-opnsense", NewRouter(cfg.MCP, true, fake), "opnsense")
+	h := NewHandler("ai-gateway-opnsense", NewRouter(cfg.MCP, true, fake, nil), "opnsense")
 
 	body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": map[string]any{}})
 	req := httptest.NewRequest(http.MethodPost, "/opnsense/mcp", bytes.NewReader(body))
@@ -181,5 +182,23 @@ func TestStreamableHTTPHandlerRoundTrip(t *testing.T) {
 	}
 	if !strings.Contains(rec.Body.String(), "zephyrex.shop") {
 		t.Fatalf("expected target enum in tools/list: %s", rec.Body.String())
+	}
+}
+
+func TestMCPTargetACLEnforcement(t *testing.T) {
+	cfg := testMCPConfig(t)
+	fake := &fakeInvoker{}
+	router := NewRouter(cfg.MCP, true, fake, nil)
+
+	ctx := auth.WithPrincipal(context.Background(), &auth.Principal{
+		KeyID:              "zeph-only",
+		AllowedMCPServices: []string{"opnsense"},
+		AllowedMCPTargets:  []string{"zephyrex", "zephyrex.*"},
+	})
+	if _, err := router.CallServiceTool(ctx, "opnsense", "get_interfaces", map[string]any{"target": "zephyrex.shop"}); err != nil {
+		t.Fatalf("allowed target failed: %v", err)
+	}
+	if _, err := router.CallServiceTool(ctx, "opnsense", "get_interfaces", map[string]any{"target": "globex"}); err == nil {
+		t.Fatal("expected globex target to be forbidden for zephyrex-only key")
 	}
 }

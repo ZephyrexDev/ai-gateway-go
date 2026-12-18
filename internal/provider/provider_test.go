@@ -14,6 +14,7 @@ import (
 
 	"github.com/JamesonRGrieve/ai-gateway-go/internal/config"
 	"github.com/JamesonRGrieve/ai-gateway-go/internal/pool"
+	"github.com/JamesonRGrieve/ai-gateway-go/internal/usage"
 )
 
 func TestSystemOneDecisionViaChatAndNative(t *testing.T) {
@@ -29,7 +30,7 @@ func TestSystemOneDecisionViaChatAndNative(t *testing.T) {
 	so, err := NewSystemOne("liquid-d1", config.ModelConfig{
 		Kind: "decision",
 		Spec: pool.Spec{Upstream: upstream.URL},
-	}, upstream.Client())
+	}, upstream.Client(), nil)
 	if err != nil {
 		t.Fatalf("NewSystemOne: %v", err)
 	}
@@ -68,7 +69,7 @@ func TestComfyUIImageGeneration(t *testing.T) {
 		ComfyUIURL: upstream.URL,
 		Workflow:   "sdxl.json",
 		Bindings:   map[string][]string{"positive": {"6", "text"}, "seed": {"3", "seed"}},
-	}, dir, "workflows", upstream.Client())
+	}, dir, "workflows", upstream.Client(), nil)
 	if err != nil {
 		t.Fatalf("NewComfyUI: %v", err)
 	}
@@ -87,5 +88,46 @@ func TestComfyUIImageGeneration(t *testing.T) {
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || len(out.Data) != 1 || out.Data[0].B64 == "" {
 		t.Fatalf("unexpected image response: %s", rec.Body.String())
+	}
+}
+
+func TestOpenAICompatFailoverAndUsageTracking(t *testing.T) {
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer primary.Close()
+
+	var seenModel string
+	fallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		seenModel, _ = body["model"].(string)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"1","choices":[],"usage":{"prompt_tokens":12,"completion_tokens":8,"total_tokens":20}}`))
+	}))
+	defer fallback.Close()
+
+	tr, _ := usage.NewTracker("", nil)
+	p, err := NewOpenAICompat("qwen-72gb", config.ModelConfig{
+		Kind: "openai",
+		Spec: pool.Spec{
+			Tiers: []pool.TierConfig{
+				{Targets: []pool.UpstreamTarget{{URL: primary.URL, Model: "qwen3.8:q8"}}},
+				{Targets: []pool.UpstreamTarget{{URL: fallback.URL, Model: "qwen3.8-vllm"}}},
+			},
+		},
+	}, primary.Client(), tr)
+	if err != nil {
+		t.Fatalf("NewOpenAICompat: %v", err)
+	}
+
+	reqBody := []byte(`{"model":"qwen-72gb","messages":[{"role":"user","content":"hi"}]}`)
+	rec := httptest.NewRecorder()
+	p.HandleChat(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(reqBody)), reqBody)
+	if rec.Code != http.StatusOK || seenModel != "qwen3.8-vllm" {
+		t.Fatalf("failover failed: code=%d seenModel=%q body=%s", rec.Code, seenModel, rec.Body.String())
+	}
+	if tr.Snapshot("", "", "").Total.TotalTokens != 20 {
+		t.Fatalf("expected 20 tracked tokens, got %+v", tr.Snapshot("", "", "").Total)
 	}
 }

@@ -6,12 +6,18 @@
 package provider
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"sort"
+	"time"
 
+	"github.com/JamesonRGrieve/ai-gateway-go/internal/auth"
 	"github.com/JamesonRGrieve/ai-gateway-go/internal/config"
+	"github.com/JamesonRGrieve/ai-gateway-go/internal/middleware"
+	"github.com/JamesonRGrieve/ai-gateway-go/internal/pool"
+	"github.com/JamesonRGrieve/ai-gateway-go/internal/usage"
 )
 
 // ModelInfo describes one model exposed on GET /v1/models.
@@ -27,6 +33,7 @@ type ModelInfo struct {
 // Implement only the capabilities your backend supports; unsupported endpoints return 400.
 type Provider interface {
 	Info() ModelInfo
+	PoolStatus() []pool.UpstreamStatus
 	HandleChat(w http.ResponseWriter, r *http.Request, rawBody []byte)
 	HandleEmbeddings(w http.ResponseWriter, r *http.Request, rawBody []byte)
 	HandleImages(w http.ResponseWriter, r *http.Request, rawBody []byte)
@@ -36,11 +43,15 @@ type Provider interface {
 // BaseProvider supplies default "unsupported capability" responses so concrete
 // providers only implement the methods they support.
 type BaseProvider struct {
-	Model ModelInfo
+	Model   ModelInfo
+	Tracker *usage.Tracker
 }
 
 // Info returns the provider's ModelInfo.
 func (b BaseProvider) Info() ModelInfo { return b.Model }
+
+// PoolStatus defaults to nil for pool-less providers.
+func (b BaseProvider) PoolStatus() []pool.UpstreamStatus { return nil }
 
 // HandleChat defaults to 400 unsupported.
 func (b BaseProvider) HandleChat(w http.ResponseWriter, _ *http.Request, _ []byte) {
@@ -62,6 +73,32 @@ func (b BaseProvider) HandleSystemOne(w http.ResponseWriter, _ *http.Request, _ 
 	WriteError(w, http.StatusBadRequest, fmt.Sprintf("model %q (%s) does not support /v1/systemone", b.Model.ID, b.Model.Kind))
 }
 
+// RecordUsage emits a usage.Record if Tracker is configured.
+func (b BaseProvider) RecordUsage(ctx context.Context, kind, upstreamURL string, status int, start time.Time, promptTok, compTok, totalTok, images int64) {
+	if b.Tracker == nil {
+		return
+	}
+	var keyID, client string
+	if p := auth.FromContext(ctx); p != nil {
+		keyID = p.KeyID
+		client = p.Client
+	}
+	b.Tracker.Record(usage.Record{
+		RequestID:        middleware.RequestIDFromContext(ctx),
+		KeyID:            keyID,
+		Client:           client,
+		Kind:             kind,
+		ModelOrService:   b.Model.ID,
+		UpstreamURL:      upstreamURL,
+		Status:           status,
+		LatencyMs:        time.Since(start).Milliseconds(),
+		PromptTokens:     promptTok,
+		CompletionTokens: compTok,
+		TotalTokens:      totalTok,
+		ImageCount:       images,
+	})
+}
+
 // Registry maps public model IDs to their Provider implementations.
 type Registry struct {
 	providers    map[string]Provider
@@ -69,7 +106,7 @@ type Registry struct {
 }
 
 // BuildRegistry constructs a Registry from GatewayConfig.
-func BuildRegistry(cfg *config.GatewayConfig, httpClient *http.Client) (*Registry, error) {
+func BuildRegistry(cfg *config.GatewayConfig, httpClient *http.Client, tracker *usage.Tracker) (*Registry, error) {
 	reg := &Registry{
 		providers:    make(map[string]Provider, len(cfg.Models)),
 		defaultImage: cfg.DefaultImage,
@@ -81,11 +118,11 @@ func BuildRegistry(cfg *config.GatewayConfig, httpClient *http.Client) (*Registr
 		)
 		switch m.Kind {
 		case "openai":
-			p, err = NewOpenAICompat(name, m, httpClient)
+			p, err = NewOpenAICompat(name, m, httpClient, tracker)
 		case "decision", "embeddings", "":
-			p, err = NewSystemOne(name, m, httpClient)
+			p, err = NewSystemOne(name, m, httpClient, tracker)
 		case "comfyui":
-			p, err = NewComfyUI(name, m, cfg.BaseDir, cfg.WorkflowsDir, httpClient)
+			p, err = NewComfyUI(name, m, cfg.BaseDir, cfg.WorkflowsDir, httpClient, tracker)
 		default:
 			return nil, fmt.Errorf("model %q: unsupported kind %q", name, m.Kind)
 		}
@@ -130,6 +167,17 @@ func (r *Registry) List() []ModelInfo {
 	return out
 }
 
+// PoolStatuses returns live per-model pool upstream snapshots.
+func (r *Registry) PoolStatuses() map[string][]pool.UpstreamStatus {
+	out := make(map[string][]pool.UpstreamStatus, len(r.providers))
+	for id, p := range r.providers {
+		if st := p.PoolStatus(); len(st) > 0 {
+			out[id] = st
+		}
+	}
+	return out
+}
+
 // WriteJSON writes a JSON response with status code.
 func WriteJSON(w http.ResponseWriter, status int, v any) {
 	b, _ := json.Marshal(v)
@@ -149,6 +197,10 @@ func WriteError(w http.ResponseWriter, status int, msg string) {
 func WriteBusy(w http.ResponseWriter, msg string) {
 	w.Header().Set("Retry-After", "1")
 	WriteError(w, http.StatusServiceUnavailable, msg)
+}
+
+func isRetryableStatus(code int) bool {
+	return code == http.StatusBadGateway || code == http.StatusServiceUnavailable || code == http.StatusGatewayTimeout
 }
 
 func truncate(s string, n int) string {

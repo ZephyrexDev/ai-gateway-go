@@ -9,19 +9,24 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
+	"github.com/JamesonRGrieve/ai-gateway-go/internal/auth"
 	"github.com/JamesonRGrieve/ai-gateway-go/internal/config"
+	"github.com/JamesonRGrieve/ai-gateway-go/internal/middleware"
 	"github.com/JamesonRGrieve/ai-gateway-go/internal/toon"
+	"github.com/JamesonRGrieve/ai-gateway-go/internal/usage"
 )
 
 const targetParam = "target"
 
 // Router manages tool discovery caching, client[.site] multiplexing,
-// cross-service canonical tool mapping, and TOON compression.
+// cross-service canonical tool mapping, per-key ACLs, usage recording, and TOON.
 type Router struct {
 	cfg     config.MCPConfig
 	defToon bool
 	invoker Invoker
+	tracker *usage.Tracker
 
 	mu        sync.RWMutex
 	toolCache map[string][]ToolDef
@@ -29,7 +34,7 @@ type Router struct {
 }
 
 // NewRouter creates a Router backed by invoker (defaults to HTTPInvoker).
-func NewRouter(cfg config.MCPConfig, defaultToon bool, invoker Invoker) *Router {
+func NewRouter(cfg config.MCPConfig, defaultToon bool, invoker Invoker, tracker *usage.Tracker) *Router {
 	if invoker == nil {
 		invoker = &HTTPInvoker{}
 	}
@@ -37,9 +42,33 @@ func NewRouter(cfg config.MCPConfig, defaultToon bool, invoker Invoker) *Router 
 		cfg:       cfg,
 		defToon:   defaultToon,
 		invoker:   invoker,
+		tracker:   tracker,
 		toolCache: make(map[string][]ToolDef),
 		toolOwner: make(map[string]string),
 	}
+}
+
+func (r *Router) recordMCP(ctx context.Context, service, toolName, target, upURL string, status int, start time.Time) {
+	if r.tracker == nil {
+		return
+	}
+	var keyID, client string
+	if p := auth.FromContext(ctx); p != nil {
+		keyID = p.KeyID
+		client = p.Client
+	}
+	r.tracker.Record(usage.Record{
+		RequestID:      middleware.RequestIDFromContext(ctx),
+		KeyID:          keyID,
+		Client:         client,
+		Kind:           "mcp",
+		ModelOrService: service,
+		ToolName:       toolName,
+		Target:         target,
+		UpstreamURL:    upURL,
+		Status:         status,
+		LatencyMs:      time.Since(start).Milliseconds(),
+	})
 }
 
 func deepCopySchema(in map[string]any) map[string]any {
@@ -221,6 +250,12 @@ func (r *Router) ListAllTools(ctx context.Context) ([]ToolDef, error) {
 
 // CallServiceTool dispatches toolName on serviceName to the resolved client[.site].
 func (r *Router) CallServiceTool(ctx context.Context, serviceName, toolName string, args map[string]any) ([]string, error) {
+	start := time.Now()
+	p := auth.FromContext(ctx)
+	if !p.AllowsMCPService(serviceName) {
+		r.recordMCP(ctx, serviceName, toolName, "", "", 403, start)
+		return nil, fmt.Errorf("%w: key not permitted for mcp service %q", auth.ErrForbidden, serviceName)
+	}
 	svc, ok := r.cfg.Services[serviceName]
 	if !ok {
 		return nil, fmt.Errorf("unknown mcp service %q", serviceName)
@@ -229,23 +264,32 @@ func (r *Router) CallServiceTool(ctx context.Context, serviceName, toolName stri
 		return nil, fmt.Errorf("tool %q is disabled on service %q", toolName, serviceName)
 	}
 	target, forwardArgs := extractTarget(args)
-	_, site, err := svc.Resolve(target)
+	canonicalTarget, site, err := svc.Resolve(target)
 	if err != nil {
+		r.recordMCP(ctx, serviceName, toolName, target, "", 400, start)
 		return nil, err
+	}
+	if !p.AllowsMCPTarget(canonicalTarget) {
+		r.recordMCP(ctx, serviceName, toolName, canonicalTarget, site.URL, 403, start)
+		return nil, fmt.Errorf("%w: key not permitted for mcp target %q", auth.ErrForbidden, canonicalTarget)
 	}
 	parts, err := r.invoker.CallTool(ctx, site, toolName, forwardArgs)
 	if err != nil {
+		r.recordMCP(ctx, serviceName, toolName, canonicalTarget, site.URL, 502, start)
 		return nil, err
 	}
+	r.recordMCP(ctx, serviceName, toolName, canonicalTarget, site.URL, 200, start)
 	toonOn := svc.Toon != nil && *svc.Toon
-	for i, p := range parts {
-		parts[i] = toon.MaybeEncodeJSON(p, toonOn)
+	for i, pt := range parts {
+		parts[i] = toon.MaybeEncodeJSON(pt, toonOn)
 	}
 	return parts, nil
 }
 
 // CallMappedTool translates canonical args and dispatches to the mapped upstream tool.
 func (r *Router) CallMappedTool(ctx context.Context, toolName string, args map[string]any) ([]string, error) {
+	start := time.Now()
+	p := auth.FromContext(ctx)
 	mt, ok := r.cfg.MappedTools[toolName]
 	if !ok {
 		return nil, fmt.Errorf("unknown mapped tool %q", toolName)
@@ -253,12 +297,22 @@ func (r *Router) CallMappedTool(ctx context.Context, toolName string, args map[s
 	target, cleanArgs := extractTarget(args)
 	_, route, err := mt.ResolveRoute(target)
 	if err != nil {
+		r.recordMCP(ctx, "mapped", toolName, target, "", 400, start)
 		return nil, err
 	}
+	if !p.AllowsMCPService(route.Service) {
+		r.recordMCP(ctx, route.Service, toolName, target, "", 403, start)
+		return nil, fmt.Errorf("%w: key not permitted for mcp service %q", auth.ErrForbidden, route.Service)
+	}
 	svc := r.cfg.Services[route.Service]
-	_, site, err := svc.Resolve(route.Target)
+	canonicalTarget, site, err := svc.Resolve(route.Target)
 	if err != nil {
+		r.recordMCP(ctx, route.Service, toolName, route.Target, "", 400, start)
 		return nil, err
+	}
+	if !p.AllowsMCPTarget(canonicalTarget) {
+		r.recordMCP(ctx, route.Service, toolName, canonicalTarget, site.URL, 403, start)
+		return nil, fmt.Errorf("%w: key not permitted for mcp target %q", auth.ErrForbidden, canonicalTarget)
 	}
 	upstreamArgs := make(map[string]any, len(route.Defaults)+len(cleanArgs))
 	for k, v := range route.Defaults {
@@ -273,14 +327,16 @@ func (r *Router) CallMappedTool(ctx context.Context, toolName string, args map[s
 	}
 	parts, err := r.invoker.CallTool(ctx, site, route.UpstreamTool, upstreamArgs)
 	if err != nil {
+		r.recordMCP(ctx, route.Service, toolName, canonicalTarget, site.URL, 502, start)
 		return nil, err
 	}
+	r.recordMCP(ctx, route.Service, toolName, canonicalTarget, site.URL, 200, start)
 	toonOn := svc.Toon != nil && *svc.Toon
 	if mt.Toon != nil {
 		toonOn = *mt.Toon
 	}
-	for i, p := range parts {
-		parts[i] = toon.MaybeEncodeJSON(p, toonOn)
+	for i, pt := range parts {
+		parts[i] = toon.MaybeEncodeJSON(pt, toonOn)
 	}
 	return parts, nil
 }

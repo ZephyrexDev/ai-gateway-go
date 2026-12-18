@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/JamesonRGrieve/ai-gateway-go/internal/auth"
 	"github.com/JamesonRGrieve/ai-gateway-go/internal/pool"
 )
 
@@ -21,10 +22,20 @@ type ServerConfig struct {
 	DefaultToon *bool  `json:"default_toon,omitempty"` // default true
 }
 
-// AuthConfig configures optional virtual API keys for gateway callers.
+// AuthConfig configures virtual API keys and admin authentication.
 type AuthConfig struct {
-	// VirtualKeysEnv names env vars whose values are accepted as Bearer keys.
+	// VirtualKeys defines named, scoped virtual API keys with ACLs, rate limits, and budgets.
+	VirtualKeys []auth.KeySpec `json:"virtual_keys,omitempty"`
+	// VirtualKeysEnv is the legacy flat list of env vars accepted as unscoped Bearer keys.
 	VirtualKeysEnv []string `json:"virtual_keys_env,omitempty"`
+	// AdminKeyEnv names the env var holding the Bearer token for /admin/* endpoints.
+	AdminKeyEnv string `json:"admin_key_env,omitempty"`
+}
+
+// UsageConfig configures per-key usage tracking and persistence.
+type UsageConfig struct {
+	// LogPath is an optional append-only JSONL file for durable usage & budget persistence.
+	LogPath string `json:"log_path,omitempty"`
 }
 
 // ModelConfig defines one OpenAI-surface model routed by the gateway.
@@ -381,6 +392,7 @@ type MCPConfig struct {
 type GatewayConfig struct {
 	Server       ServerConfig           `json:"server,omitempty"`
 	Auth         AuthConfig             `json:"auth,omitempty"`
+	Usage        UsageConfig            `json:"usage,omitempty"`
 	DefaultImage string                 `json:"default_image_model,omitempty"`
 	WorkflowsDir string                 `json:"workflows_dir,omitempty"`
 	Models       map[string]ModelConfig `json:"models,omitempty"`

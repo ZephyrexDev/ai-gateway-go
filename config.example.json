@@ -4,11 +4,37 @@
     "default_toon": true
   },
   "auth": {
-    "virtual_keys_env": []
+    "admin_key_env": "AI_GATEWAY_ADMIN_KEY",
+    "virtual_keys": [
+      {
+        "id": "zephyrex-agents",
+        "key_env": "AI_GATEWAY_ZEPHYREX_KEY",
+        "client": "zephyrex",
+        "allowed_models": ["*"],
+        "allowed_mcp_services": ["opnsense", "nextcloud", "netbox", "semaphore"],
+        "allowed_mcp_targets": ["zephyrex", "zephyrex.*"],
+        "rpm_limit": 120,
+        "tpm_limit": 500000,
+        "max_tokens_budget": 0
+      }
+    ]
+  },
+  "usage": {
+    "log_path": "/var/lib/ai-gateway/usage.jsonl"
   },
   "default_image_model": "sdxl-default",
   "workflows_dir": "workflows",
   "models": {
+    "qwen-72gb": {
+      "kind": "openai",
+      "max_in_flight": 16,
+      "queue_timeout_ms": 5000,
+      "cooldown_sec": 15,
+      "tiers": [
+        { "targets": [{ "url": "http://198.51.100.29:11434", "weight": 1, "model": "qwen3.8-27b:q8" }], "fill_below": 8 },
+        { "targets": [{ "url": "http://198.51.100.29:8000", "weight": 1, "model": "qwen3.8-27b" }] }
+      ]
+    },
     "liquid-d1": {
       "kind": "decision",
       "max_in_flight": 16,
@@ -20,11 +46,6 @@
     "bge-m3": {
       "kind": "embeddings",
       "upstreams": ["http://198.51.100.29:8082"]
-    },
-    "qwen-local": {
-      "kind": "openai",
-      "upstreams": ["http://198.51.100.29:8000"],
-      "upstream_model": "Qwen/Qwen3-Coder"
     }
   },
   "mcp": {

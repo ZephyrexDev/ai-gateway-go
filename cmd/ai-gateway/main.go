@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 // Command ai-gateway runs the unified AI & MCP gateway (or a single subsystem:
-// mcp, llm, images) from one static Go binary.
+// mcp, llm, images) from one static Go binary with SIGHUP live config reload.
 package main
 
 import (
@@ -39,10 +39,22 @@ func main() {
 		os.Exit(2)
 	}
 
-	cfg, err := config.Load(*cfgPath)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(1)
+	if subcmd == "validate" {
+		cfg, err := config.Load(*cfgPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+		cfg.Usage.LogPath = "" // validate must be read-only and never mkdir log paths
+		srv, err := gateway.New(cfg, gateway.AllEnabled())
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "invalid config: %v\n", err)
+			os.Exit(1)
+		}
+		_ = srv.Close()
+		fmt.Printf("ok: %d model(s), %d mcp service(s), %d mapped tool(s), %d virtual key(s)\n",
+			len(cfg.Models), len(cfg.MCP.Services), len(cfg.MCP.MappedTools), len(cfg.Auth.VirtualKeys))
+		return
 	}
 
 	opts := gateway.AllEnabled()
@@ -54,14 +66,6 @@ func main() {
 		opts = gateway.Options{EnableLLM: true}
 	case "images":
 		opts = gateway.Options{EnableImages: true}
-	case "validate":
-		if _, err := gateway.New(cfg, gateway.AllEnabled()); err != nil {
-			fmt.Fprintf(os.Stderr, "invalid config: %v\n", err)
-			os.Exit(1)
-		}
-		fmt.Printf("ok: %d model(s), %d mcp service(s), %d mapped tool(s)\n",
-			len(cfg.Models), len(cfg.MCP.Services), len(cfg.MCP.MappedTools))
-		return
 	default:
 		fmt.Fprintf(os.Stderr, "unknown subcommand %q (expected: serve, mcp, llm, images, validate)\n", subcmd)
 		os.Exit(2)
@@ -70,22 +74,37 @@ func main() {
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	opts.Logger = logger
 
-	srv, err := gateway.New(cfg, opts)
+	rel, err := gateway.NewReloadable(*cfgPath, opts)
 	if err != nil {
 		logger.Error("gateway init failed", "err", err)
 		os.Exit(1)
 	}
+	defer func() { _ = rel.Close() }()
 
-	addr := cfg.Server.Addr
+	cur := rel.Current()
+	addr := cur.Config.Server.Addr
 	if *addrOverride != "" {
 		addr = *addrOverride
 	}
 
 	httpSrv := &http.Server{
 		Addr:              addr,
-		Handler:           srv.Handler,
+		Handler:           rel,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
+
+	// Live hot reload on SIGHUP.
+	sighup := make(chan os.Signal, 1)
+	signal.Notify(sighup, syscall.SIGHUP)
+	go func() {
+		for range sighup {
+			if err := rel.Reload(); err != nil {
+				logger.Error("SIGHUP config reload failed (keeping previous config)", "err", err)
+			} else {
+				logger.Info("SIGHUP config reloaded")
+			}
+		}
+	}()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -100,9 +119,10 @@ func main() {
 	logger.Info("ai-gateway listening",
 		"mode", subcmd,
 		"addr", addr,
-		"models", len(cfg.Models),
-		"mcp_services", len(cfg.MCP.Services),
-		"mapped_tools", len(cfg.MCP.MappedTools),
+		"models", len(cur.Config.Models),
+		"mcp_services", len(cur.Config.MCP.Services),
+		"mapped_tools", len(cur.Config.MCP.MappedTools),
+		"virtual_keys", len(cur.Config.Auth.VirtualKeys),
 	)
 	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		logger.Error("server error", "err", err)
