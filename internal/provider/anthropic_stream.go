@@ -108,8 +108,11 @@ func (s *anthropicStreamWriter) Write(p []byte) (int, error) {
 			if i < 0 {
 				break
 			}
-			s.handleLine(s.pending[:i])
+			// Take the line off before handling it: a [DONE] line runs
+			// finish(), which drains what is still pending.
+			line := s.pending[:i]
 			s.pending = s.pending[i+1:]
+			s.handleLine(line)
 		}
 	case modeUndecided:
 	}
@@ -167,6 +170,7 @@ func (s *anthropicStreamWriter) handleLine(line []byte) {
 	}
 	data = bytes.TrimSpace(data)
 	if bytes.Equal(data, []byte("[DONE]")) {
+		s.pending = nil // nothing after [DONE] is content
 		s.finish()
 		return
 	}
