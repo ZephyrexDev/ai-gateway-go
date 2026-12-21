@@ -17,9 +17,9 @@ import (
 	"time"
 )
 
-// fakeIdP is a minimal OpenID Connect provider: discovery, and a token
+// fakeProvider is a minimal OpenID Connect provider: discovery, and a token
 // endpoint that checks the code, client secret and PKCE verifier.
-type fakeIdP struct {
+type fakeProvider struct {
 	srv *httptest.Server
 
 	mu        sync.Mutex
@@ -29,9 +29,9 @@ type fakeIdP struct {
 	email     string
 }
 
-func newFakeIdP(t *testing.T) *fakeIdP {
+func newFakeProvider(t *testing.T) *fakeProvider {
 	t.Helper()
-	idp := &fakeIdP{}
+	idp := &fakeProvider{}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]string{
@@ -63,7 +63,7 @@ func newFakeIdP(t *testing.T) *fakeIdP {
 	return idp
 }
 
-func adminUIGateway(t *testing.T, idp *fakeIdP) *Reloadable {
+func adminUIGateway(t *testing.T, idp *fakeProvider) *Reloadable {
 	t.Helper()
 	t.Setenv("AIGW_TEST_ADMIN_KEY", "admin-tok")
 	t.Setenv("AIGW_TEST_SESSION_KEY", strings.Repeat("k", 48))
@@ -118,7 +118,7 @@ func cookieNamed(rec *httptest.ResponseRecorder, name string) *http.Cookie {
 }
 
 // signIn drives login -> provider -> callback and returns the callback's response.
-func signIn(t *testing.T, gw http.Handler, idp *fakeIdP, code string) *httptest.ResponseRecorder {
+func signIn(t *testing.T, gw http.Handler, idp *fakeProvider, code string) *httptest.ResponseRecorder {
 	t.Helper()
 	login := serve(t, gw, http.MethodGet, "/admin/ui/login", nil, nil, "")
 	if login.Code != http.StatusFound {
@@ -142,7 +142,7 @@ func signIn(t *testing.T, gw http.Handler, idp *fakeIdP, code string) *httptest.
 }
 
 func TestAdminUISignInAndSession(t *testing.T) {
-	idp := newFakeIdP(t)
+	idp := newFakeProvider(t)
 	idp.groups, idp.email = []string{"staff", "ai-gateway-admins"}, "ops@example.test"
 	gw := adminUIGateway(t, idp)
 
@@ -220,7 +220,7 @@ func TestAdminUIRefusesOutsiders(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			idp := newFakeIdP(t)
+			idp := newFakeProvider(t)
 			idp.groups = tc.groups
 			gw := adminUIGateway(t, idp)
 			cb := signIn(t, gw, idp, tc.code)
@@ -232,7 +232,7 @@ func TestAdminUIRefusesOutsiders(t *testing.T) {
 }
 
 func TestAdminUICallbackNeedsItsLoginState(t *testing.T) {
-	idp := newFakeIdP(t)
+	idp := newFakeProvider(t)
 	idp.groups = []string{"ai-gateway-admins"}
 	gw := adminUIGateway(t, idp)
 	// A callback with no login cookie (forged or replayed) never signs in.
