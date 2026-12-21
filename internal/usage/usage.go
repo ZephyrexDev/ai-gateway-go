@@ -17,7 +17,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/JamesonRGrieve/ai-gateway-go/internal/billing"
+	"github.com/ZephyrexDev/ai-gateway-go/internal/billing"
 )
 
 // Record represents one completed gateway call.

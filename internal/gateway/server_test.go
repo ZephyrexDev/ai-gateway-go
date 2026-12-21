@@ -12,7 +12,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/JamesonRGrieve/ai-gateway-go/internal/config"
+	"github.com/ZephyrexDev/ai-gateway-go/internal/config"
 )
 
 func TestGatewayAuthACLsAdminUsageAndHotReload(t *testing.T) {

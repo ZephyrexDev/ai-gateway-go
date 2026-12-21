@@ -16,8 +16,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/JamesonRGrieve/ai-gateway-go/internal/config"
-	"github.com/JamesonRGrieve/ai-gateway-go/internal/gateway"
+	"github.com/ZephyrexDev/ai-gateway-go/internal/config"
+	"github.com/ZephyrexDev/ai-gateway-go/internal/gateway"
 )
 
 func main() {

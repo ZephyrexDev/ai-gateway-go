@@ -12,9 +12,9 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/JamesonRGrieve/ai-gateway-go/internal/auth"
-	"github.com/JamesonRGrieve/ai-gateway-go/internal/billing"
-	"github.com/JamesonRGrieve/ai-gateway-go/internal/pool"
+	"github.com/ZephyrexDev/ai-gateway-go/internal/auth"
+	"github.com/ZephyrexDev/ai-gateway-go/internal/billing"
+	"github.com/ZephyrexDev/ai-gateway-go/internal/pool"
 )
 
 // ServerConfig controls HTTP listener settings.

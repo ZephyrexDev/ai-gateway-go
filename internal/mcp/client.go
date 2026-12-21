@@ -17,7 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/JamesonRGrieve/ai-gateway-go/internal/config"
+	"github.com/ZephyrexDev/ai-gateway-go/internal/config"
 )
 
 // ToolDef represents one MCP tool declaration (JSON-RPC 2.0 wire shape).

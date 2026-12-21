@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/JamesonRGrieve/ai-gateway-go/internal/config"
-	"github.com/JamesonRGrieve/ai-gateway-go/internal/pool"
+	"github.com/ZephyrexDev/ai-gateway-go/internal/config"
+	"github.com/ZephyrexDev/ai-gateway-go/internal/pool"
 )
 
 // newCompatOver builds an OpenAICompat over one upstream with the provider's

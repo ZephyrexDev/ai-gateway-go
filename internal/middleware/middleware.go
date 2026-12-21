@@ -16,7 +16,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/JamesonRGrieve/ai-gateway-go/internal/auth"
+	"github.com/ZephyrexDev/ai-gateway-go/internal/auth"
 )
 
 type ctxKey string

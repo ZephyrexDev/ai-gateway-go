@@ -14,9 +14,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/JamesonRGrieve/ai-gateway-go/internal/config"
-	"github.com/JamesonRGrieve/ai-gateway-go/internal/pool"
-	"github.com/JamesonRGrieve/ai-gateway-go/internal/usage"
+	"github.com/ZephyrexDev/ai-gateway-go/internal/config"
+	"github.com/ZephyrexDev/ai-gateway-go/internal/pool"
+	"github.com/ZephyrexDev/ai-gateway-go/internal/usage"
 )
 
 // SystemOne serves llama-server decision models (/v1/systemone via chat

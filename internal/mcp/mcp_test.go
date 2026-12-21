@@ -11,8 +11,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/JamesonRGrieve/ai-gateway-go/internal/auth"
-	"github.com/JamesonRGrieve/ai-gateway-go/internal/config"
+	"github.com/ZephyrexDev/ai-gateway-go/internal/auth"
+	"github.com/ZephyrexDev/ai-gateway-go/internal/config"
 )
 
 type fakeInvoker struct {

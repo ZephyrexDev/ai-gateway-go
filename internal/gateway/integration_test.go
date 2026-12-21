@@ -16,8 +16,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/JamesonRGrieve/ai-gateway-go/internal/config"
-	"github.com/JamesonRGrieve/ai-gateway-go/internal/gateway"
+	"github.com/ZephyrexDev/ai-gateway-go/internal/config"
+	"github.com/ZephyrexDev/ai-gateway-go/internal/gateway"
 )
 
 // startFakeMCPServer starts a real Streamable HTTP MCP JSON-RPC 2.0 server on loopback.

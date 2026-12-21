@@ -1,3 +1,3 @@
-module github.com/JamesonRGrieve/ai-gateway-go
+module github.com/ZephyrexDev/ai-gateway-go
 
 go 1.24

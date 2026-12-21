@@ -12,9 +12,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/JamesonRGrieve/ai-gateway-go/internal/config"
-	"github.com/JamesonRGrieve/ai-gateway-go/internal/pool"
-	"github.com/JamesonRGrieve/ai-gateway-go/internal/usage"
+	"github.com/ZephyrexDev/ai-gateway-go/internal/config"
+	"github.com/ZephyrexDev/ai-gateway-go/internal/pool"
+	"github.com/ZephyrexDev/ai-gateway-go/internal/usage"
 )
 
 func TestSystemOneDecisionViaChatAndNative(t *testing.T) {

@@ -20,13 +20,13 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/JamesonRGrieve/ai-gateway-go/internal/auth"
-	"github.com/JamesonRGrieve/ai-gateway-go/internal/billing"
-	"github.com/JamesonRGrieve/ai-gateway-go/internal/config"
-	"github.com/JamesonRGrieve/ai-gateway-go/internal/mcp"
-	"github.com/JamesonRGrieve/ai-gateway-go/internal/middleware"
-	"github.com/JamesonRGrieve/ai-gateway-go/internal/provider"
-	"github.com/JamesonRGrieve/ai-gateway-go/internal/usage"
+	"github.com/ZephyrexDev/ai-gateway-go/internal/auth"
+	"github.com/ZephyrexDev/ai-gateway-go/internal/billing"
+	"github.com/ZephyrexDev/ai-gateway-go/internal/config"
+	"github.com/ZephyrexDev/ai-gateway-go/internal/mcp"
+	"github.com/ZephyrexDev/ai-gateway-go/internal/middleware"
+	"github.com/ZephyrexDev/ai-gateway-go/internal/provider"
+	"github.com/ZephyrexDev/ai-gateway-go/internal/usage"
 )
 
 // Options controls which subsystems and hooks are active on a gateway instance.

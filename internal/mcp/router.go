@@ -11,11 +11,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/JamesonRGrieve/ai-gateway-go/internal/auth"
-	"github.com/JamesonRGrieve/ai-gateway-go/internal/config"
-	"github.com/JamesonRGrieve/ai-gateway-go/internal/middleware"
-	"github.com/JamesonRGrieve/ai-gateway-go/internal/toon"
-	"github.com/JamesonRGrieve/ai-gateway-go/internal/usage"
+	"github.com/ZephyrexDev/ai-gateway-go/internal/auth"
+	"github.com/ZephyrexDev/ai-gateway-go/internal/config"
+	"github.com/ZephyrexDev/ai-gateway-go/internal/middleware"
+	"github.com/ZephyrexDev/ai-gateway-go/internal/toon"
+	"github.com/ZephyrexDev/ai-gateway-go/internal/usage"
 )
 
 const targetParam = "target"
