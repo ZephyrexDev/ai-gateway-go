@@ -21,6 +21,8 @@ import (
 type ServerConfig struct {
 	Addr        string `json:"addr,omitempty"`         // default "127.0.0.1:8600"
 	DefaultToon *bool  `json:"default_toon,omitempty"` // default true
+	// MaxBodyMB caps every request body in MiB (0 uses 64); a larger body gets 413.
+	MaxBodyMB int64 `json:"max_body_mb,omitempty"`
 }
 
 // AuthConfig configures virtual API keys and admin authentication.

@@ -135,6 +135,7 @@ func New(cfg *config.GatewayConfig, opts Options) (*Server, error) {
 
 	mws := []middleware.Middleware{
 		middleware.RequestID(),
+		middleware.MaxBody(cfg.Server.MaxBodyMB << 20),
 		middleware.VirtualKeyAuth(authMgr),
 		middleware.Logging(opts.Logger),
 	}
@@ -404,6 +405,16 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// writeBodyError answers a failed request-body read: 413 when the body ran
+// past the server's max_body_mb (middleware.MaxBody), 400 for anything else.
+func writeBodyError(w http.ResponseWriter, err error) {
+	if middleware.IsBodyTooLarge(err) {
+		provider.WriteError(w, http.StatusRequestEntityTooLarge, "request body too large")
+		return
+	}
+	provider.WriteError(w, http.StatusBadRequest, err.Error())
+}
+
 func readBodyAndModel(r *http.Request) ([]byte, string, error) {
 	raw, err := io.ReadAll(r.Body)
 	if err != nil {
@@ -439,7 +450,7 @@ func copyResponse(dst http.ResponseWriter, src *httptest.ResponseRecorder) {
 func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	raw, model, err := readBodyAndModel(r)
 	if err != nil {
-		provider.WriteError(w, http.StatusBadRequest, err.Error())
+		writeBodyError(w, err)
 		return
 	}
 	if !checkModelAccess(w, r, model) {
@@ -487,7 +498,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) {
 	raw, model, err := readBodyAndModel(r)
 	if err != nil {
-		provider.WriteError(w, http.StatusBadRequest, err.Error())
+		writeBodyError(w, err)
 		return
 	}
 	if !checkModelAccess(w, r, model) {
@@ -521,7 +532,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 func (s *Server) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 	raw, model, err := readBodyAndModel(r)
 	if err != nil {
-		provider.WriteError(w, http.StatusBadRequest, err.Error())
+		writeBodyError(w, err)
 		return
 	}
 	if !checkModelAccess(w, r, model) {
@@ -539,7 +550,7 @@ func (s *Server) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleImages(w http.ResponseWriter, r *http.Request) {
 	raw, model, err := readBodyAndModel(r)
 	if err != nil {
-		provider.WriteError(w, http.StatusBadRequest, err.Error())
+		writeBodyError(w, err)
 		return
 	}
 	if model == "" {
@@ -560,7 +571,7 @@ func (s *Server) handleImages(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleSystemOne(w http.ResponseWriter, r *http.Request) {
 	raw, model, err := readBodyAndModel(r)
 	if err != nil {
-		provider.WriteError(w, http.StatusBadRequest, err.Error())
+		writeBodyError(w, err)
 		return
 	}
 	var p provider.Provider
@@ -587,7 +598,7 @@ func (s *Server) handleSystemOne(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 	raw, model, err := readBodyAndModel(r)
 	if err != nil {
-		provider.WriteError(w, http.StatusBadRequest, err.Error())
+		writeBodyError(w, err)
 		return
 	}
 	if model == "" {
@@ -677,7 +688,7 @@ func readMultipartBodyAndModel(r *http.Request) ([]byte, string, string, error) 
 func (s *Server) handleAudioMultipart(w http.ResponseWriter, r *http.Request, kind, path string) {
 	raw, ct, model, err := readMultipartBodyAndModel(r)
 	if err != nil {
-		provider.WriteError(w, http.StatusBadRequest, err.Error())
+		writeBodyError(w, err)
 		return
 	}
 	if model == "" {

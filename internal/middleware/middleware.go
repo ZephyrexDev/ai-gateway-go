@@ -75,6 +75,33 @@ func (s *statusRecorder) Flush() {
 	}
 }
 
+// DefaultMaxBodyBytes caps a request body when the config sets no limit:
+// room for a 25 MB audio upload or a chat turn carrying base64 images.
+const DefaultMaxBodyBytes int64 = 64 << 20
+
+// MaxBody caps every request body at limit bytes (DefaultMaxBodyBytes when
+// limit <= 0). A handler that reads past it gets an *http.MaxBytesError and
+// should answer 413; see IsBodyTooLarge.
+func MaxBody(limit int64) Middleware {
+	if limit <= 0 {
+		limit = DefaultMaxBodyBytes
+	}
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Body != nil {
+				r.Body = http.MaxBytesReader(w, r.Body, limit)
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// IsBodyTooLarge reports whether err came from reading past MaxBody's limit.
+func IsBodyTooLarge(err error) bool {
+	var mbe *http.MaxBytesError
+	return errors.As(err, &mbe)
+}
+
 // Logging emits structured slog access logs per request.
 func Logging(logger *slog.Logger) Middleware {
 	if logger == nil {

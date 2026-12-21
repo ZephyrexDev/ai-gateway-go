@@ -1,7 +1,8 @@
 {
   "server": {
     "addr": "0.0.0.0:8600",
-    "default_toon": true
+    "default_toon": true,
+    "max_body_mb": 64
   },
   "auth": {
     "admin_key_env": "AI_GATEWAY_ADMIN_KEY",
