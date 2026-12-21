@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# The full gate (make check: tidy, gofmt, vet, golangci-lint, race tests with the
+# coverage ratchet, build) on every push to git.zephyrex.dev, so nothing is
+# compiled on the shared desktop. GitHub (the push mirror) runs .github/workflows.
+name: CI
+
+on:
+  push:
+    branches: ['**']
+  workflow_dispatch:
+
+concurrency:
+  group: ci-ai-gateway-go-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    # A tier label: the Zephyrex runners carry only giant/large/normal/small/tiny.
+    runs-on: small
+    container:
+      # golang:1.24-trixie, matching go.mod.
+      image: docker.io/library/golang@sha256:5835f052b784aa39f2fe9070def3568605c8bc3fcd810f10402066348b61e716
+    timeout-minutes: 30
+    env:
+      GOLANGCI_LINT_VERSION: v2.14.0
+    steps:
+      - name: Check out
+        uses: https://code.forgejo.org/actions/checkout@v4
+
+      - name: Install golangci-lint
+        run: |
+          curl -sSfL --ipv4 https://raw.githubusercontent.com/golangci/golangci-lint/HEAD/install.sh \
+            | sh -s -- -b /usr/local/bin "${GOLANGCI_LINT_VERSION}"
+
+      - name: make check
+        run: make check GOLANGCI_LINT=/usr/local/bin/golangci-lint

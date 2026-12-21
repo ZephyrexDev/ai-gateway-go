@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# The full gate on every push to the GitHub mirror, so nothing is compiled on
+# the shared desktop. Forgejo (the primary) runs .forgejo/workflows/ci.yml.
+name: test
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: golangci/golangci-lint-action@v8
+        with:
+          version: v2.14.0
+          install-only: true
+      - run: make check GOLANGCI_LINT="$(command -v golangci-lint)"
