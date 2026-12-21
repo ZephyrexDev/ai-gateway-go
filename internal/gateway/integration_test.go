@@ -137,7 +137,7 @@ func TestEndToEndIntegrationBillingAnthropicFallbackAndMCP(t *testing.T) {
 					"toon":           true,
 					"clients": map[string]any{
 						"zephyrex": map[string]any{"primary": "house", "sites": map[string]any{"house": map[string]any{"url": opnHouse.URL}}},
-						"globex":      map[string]any{"url": opnGlobex.URL},
+						"globex":   map[string]any{"url": opnGlobex.URL},
 					},
 				},
 			},
