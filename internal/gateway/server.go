@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ZephyrexDev/ai-gateway-go/internal/adminui"
 	"github.com/ZephyrexDev/ai-gateway-go/internal/auth"
 	"github.com/ZephyrexDev/ai-gateway-go/internal/billing"
 	"github.com/ZephyrexDev/ai-gateway-go/internal/config"
@@ -57,6 +58,7 @@ type Server struct {
 	MCPRouter *mcp.Router
 	Handler   http.Handler
 	reloadFn  func() error
+	adminUI   *adminui.OIDC // nil unless auth.oidc is configured
 }
 
 // New validates and wires all enabled subsystems into an http.Handler.
@@ -67,6 +69,12 @@ func New(cfg *config.GatewayConfig, opts Options) (*Server, error) {
 		return nil, fmt.Errorf("init auth manager: %w", err)
 	}
 	authMgr.ConfigureAnonymous(cfg.Auth.AllowAnonymous, cfg.Auth.AnonymousKeyID)
+	var ui *adminui.OIDC
+	if cfg.Auth.OIDC != nil {
+		if ui, err = adminui.New(*cfg.Auth.OIDC, opts.HTTPClient); err != nil {
+			return nil, fmt.Errorf("init admin UI: %w", err)
+		}
+	}
 	tracker, err := usage.NewTracker(cfg.Usage.LogPath, calc, authMgr.RecordUsage)
 	if err != nil {
 		return nil, fmt.Errorf("init usage tracker: %w", err)
@@ -93,6 +101,7 @@ func New(cfg *config.GatewayConfig, opts Options) (*Server, error) {
 		Registry:  reg,
 		MCPRouter: mcpRouter,
 		reloadFn:  opts.ReloadFn,
+		adminUI:   ui,
 	}
 
 	mux.HandleFunc("GET /health", s.handleHealth)
@@ -108,6 +117,15 @@ func New(cfg *config.GatewayConfig, opts Options) (*Server, error) {
 	mux.HandleFunc("POST /admin/keys", s.requireAdmin(s.handleAdminUpsertKey))
 	mux.HandleFunc("DELETE /admin/keys/{id}", s.requireAdmin(s.handleAdminDeleteKey))
 	mux.HandleFunc("POST /admin/reload", s.requireAdmin(s.handleAdminReload))
+	if ui != nil {
+		// Browser admin UI, signed in through OIDC (see internal/adminui).
+		mux.HandleFunc("GET /admin/ui/{$}", ui.Page)
+		mux.HandleFunc("GET /admin/ui/login", ui.Login)
+		mux.HandleFunc("GET /admin/ui/callback", ui.Callback)
+		mux.HandleFunc("GET /admin/ui/logout", ui.Logout)
+		mux.HandleFunc("GET /admin/ui/me", ui.Me)
+		mux.Handle("GET /admin/ui", http.RedirectHandler("/admin/ui/", http.StatusMovedPermanently))
+	}
 
 	if opts.EnableLLM || opts.EnableImages {
 		mux.HandleFunc("GET /v1/models", s.handleModels)
@@ -206,12 +224,29 @@ func (r *Reloadable) Close() error {
 
 func (s *Server) requireAdmin(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		tok, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if !s.Auth.AuthenticateAdmin(tok) {
-			provider.WriteError(w, http.StatusUnauthorized, "admin authorization required")
+		tok, hasBearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if hasBearer && s.Auth.AuthenticateAdmin(tok) {
+			next(w, r)
 			return
 		}
-		next(w, r)
+		if s.adminUI != nil {
+			if _, ok := s.adminUI.SessionFrom(r); ok {
+				// A cookie rides along on cross-site requests; a state change
+				// must also carry the header a cross-site page cannot send.
+				safe := r.Method == http.MethodGet || r.Method == http.MethodHead
+				if !safe && r.Header.Get(adminui.CSRFHeader) != adminui.CSRFValue {
+					provider.WriteError(w, http.StatusForbidden, "missing "+adminui.CSRFHeader+" header")
+					return
+				}
+				next(w, r)
+				return
+			}
+		}
+		if !hasBearer && s.Auth.AuthenticateAdmin("") {
+			next(w, r) // no admin key and no virtual keys configured: admin is open
+			return
+		}
+		provider.WriteError(w, http.StatusUnauthorized, "admin authorization required")
 	}
 }
 

@@ -28,6 +28,35 @@ Zero external Go dependencies (`go.mod` is stdlib-only):
   - `GET /admin/keys`, `POST /admin/keys`, `DELETE /admin/keys/{id}`
   - `POST /admin/reload`
 
+## Admin UI (OpenID Connect)
+
+Set `auth.oidc` and the gateway serves a browser admin UI at `/admin/ui/`
+(usage, billing with CSV export, keys, pools, customers, reload), signed in
+through an OpenID Connect provider such as Authentik:
+
+```json
+"auth": {
+  "admin_key_env": "AIGW_ADMIN_KEY",
+  "oidc": {
+    "issuer": "https://auth.example.com/application/o/ai-gateway/",
+    "client_id": "ai-gateway",
+    "client_secret_env": "AIGW_OIDC_CLIENT_SECRET",
+    "redirect_url": "https://gateway.example.com/admin/ui/callback",
+    "session_key_env": "AIGW_SESSION_KEY",
+    "allowed_groups": ["ai-gateway-admins"]
+  }
+}
+```
+
+- Sign-in is the authorization code flow with PKCE, state and nonce; the ID
+  token's issuer, audience, expiry and nonce are checked, and the user must be
+  in `allowed_groups` or `allowed_emails` (one is required; nobody else gets in).
+- The session is an HMAC-signed, HttpOnly cookie keyed by `session_key_env`
+  (32+ bytes), so it survives a hot reload. `session_hours` defaults to 8.
+- A cookie-authenticated request that changes state must send
+  `X-Requested-With: aigw`, which a cross-site page cannot.
+- The admin Bearer key keeps working for scripts.
+
 ## Usage
 
 ```bash

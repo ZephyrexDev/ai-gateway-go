@@ -39,6 +39,45 @@ type AuthConfig struct {
 	// AnonymousKeyID optionally attributes unauthenticated callers to a configured KeySpec
 	// for rate limits, model ACLs, and usage/billing attribution.
 	AnonymousKeyID string `json:"anonymous_key_id,omitempty"`
+	// OIDC, when set, serves the browser admin UI at /admin/ui/ behind an
+	// OpenID Connect sign-in (Authentik). The admin Bearer key keeps working.
+	OIDC *OIDCConfig `json:"oidc,omitempty"`
+}
+
+// OIDCConfig configures the admin UI's OpenID Connect sign-in.
+type OIDCConfig struct {
+	// Issuer is the provider's issuer URL; discovery is read from
+	// <issuer>/.well-known/openid-configuration.
+	Issuer   string `json:"issuer"`
+	ClientID string `json:"client_id"`
+	// ClientSecretEnv names the env var holding the client secret (empty for a public client).
+	ClientSecretEnv string `json:"client_secret_env,omitempty"`
+	// RedirectURL is this gateway's callback, ending in /admin/ui/callback.
+	RedirectURL string `json:"redirect_url"`
+	// SessionKeyEnv names the env var holding the session signing key (32+ bytes).
+	SessionKeyEnv string `json:"session_key_env"`
+	// AllowedGroups and AllowedEmails admit a signed-in user by the ID token's
+	// groups or email claim. At least one must be set: nobody else gets in.
+	AllowedGroups []string `json:"allowed_groups,omitempty"`
+	AllowedEmails []string `json:"allowed_emails,omitempty"`
+	// SessionHours is the admin session's lifetime (default 8).
+	SessionHours int `json:"session_hours,omitempty"`
+}
+
+func (o *OIDCConfig) validate() error {
+	switch {
+	case strings.TrimSpace(o.Issuer) == "":
+		return errors.New("auth.oidc.issuer is required")
+	case strings.TrimSpace(o.ClientID) == "":
+		return errors.New("auth.oidc.client_id is required")
+	case strings.TrimSpace(o.RedirectURL) == "":
+		return errors.New("auth.oidc.redirect_url is required")
+	case strings.TrimSpace(o.SessionKeyEnv) == "":
+		return errors.New("auth.oidc.session_key_env is required")
+	case len(o.AllowedGroups) == 0 && len(o.AllowedEmails) == 0:
+		return errors.New("auth.oidc needs allowed_groups or allowed_emails")
+	}
+	return nil
 }
 
 // UsageConfig configures per-key usage tracking and persistence.
@@ -496,6 +535,11 @@ func Parse(raw []byte, baseDir string) (*GatewayConfig, error) {
 			if strings.TrimSpace(r.UpstreamTool) == "" {
 				return nil, fmt.Errorf("mapped tool %q route %q requires upstream_tool", tname, sel)
 			}
+		}
+	}
+	if cfg.Auth.OIDC != nil {
+		if err := cfg.Auth.OIDC.validate(); err != nil {
+			return nil, err
 		}
 	}
 	if len(cfg.Models) == 0 && len(cfg.Providers) == 0 && len(cfg.MCP.Services) == 0 {

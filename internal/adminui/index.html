@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI Gateway admin</title>
+<style>
+  :root { color-scheme: light dark; --line: #8884; --muted: #888; --accent: #3b6fd8; }
+  body { font: 14px/1.45 system-ui, sans-serif; margin: 0; }
+  header { display: flex; align-items: center; gap: 1rem; padding: .6rem 1.2rem; border-bottom: 1px solid var(--line); }
+  header h1 { font-size: 1rem; margin: 0; }
+  header .who { margin-left: auto; color: var(--muted); }
+  nav { display: flex; gap: .25rem; padding: .5rem 1.2rem; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  nav button { background: none; border: 1px solid transparent; border-radius: 6px; padding: .3rem .7rem; cursor: pointer; font: inherit; color: inherit; }
+  nav button.on { border-color: var(--accent); color: var(--accent); }
+  main { padding: 1rem 1.2rem; }
+  table { border-collapse: collapse; margin: .5rem 0 1rem; }
+  th, td { border-bottom: 1px solid var(--line); padding: .25rem .6rem; text-align: left; vertical-align: top; }
+  th { font-weight: 600; }
+  td.num { text-align: right; font-variant-numeric: tabular-nums; }
+  form.row { display: flex; gap: .5rem; flex-wrap: wrap; align-items: end; margin: .5rem 0 1rem; }
+  label { display: flex; flex-direction: column; font-size: 12px; color: var(--muted); }
+  input { font: inherit; padding: .25rem .4rem; }
+  .err { color: #d33; white-space: pre-wrap; }
+  .ok { color: #2a2; }
+  pre { white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<header>
+  <h1>AI Gateway admin</h1>
+  <span class="who" id="who"></span>
+  <a href="/admin/ui/logout">Sign out</a>
+</header>
+<nav id="tabs"></nav>
+<main id="main"></main>
+<script>
+"use strict";
+const main = document.getElementById("main");
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    credentials: "same-origin",
+    ...opts,
+    headers: { "X-Requested-With": "aigw", ...(opts.body ? { "Content-Type": "application/json" } : {}), ...(opts.headers || {}) },
+  });
+  if (res.status === 401) { location.href = "/admin/ui/login"; throw new Error("signed out"); }
+  const text = await res.text();
+  let data = text;
+  try { data = JSON.parse(text); } catch (_) { /* plain text */ }
+  if (!res.ok) throw new Error((data && data.error && (data.error.message || data.error)) || text || res.statusText);
+  return data;
+}
+
+function el(tag, attrs = {}, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k.startsWith("on")) e.addEventListener(k.slice(2), v); else e.setAttribute(k, v);
+  }
+  for (const k of kids) e.append(k instanceof Node ? k : document.createTextNode(k == null ? "" : String(k)));
+  return e;
+}
+
+function cell(v) {
+  if (v == null) return el("td");
+  if (typeof v === "number") return el("td", { class: "num" }, Number.isInteger(v) ? v.toLocaleString() : v.toFixed(6));
+  if (typeof v === "object") return el("td", {}, Array.isArray(v) && v.every(x => typeof x !== "object") ? v.join(", ") : JSON.stringify(v));
+  return el("td", {}, v);
+}
+
+// render draws any JSON: arrays of objects as tables, objects as sections.
+function render(data, depth = 0) {
+  if (Array.isArray(data)) {
+    if (!data.length) return el("p", {}, "(none)");
+    if (data.every(r => r && typeof r === "object" && !Array.isArray(r))) {
+      const cols = [...new Set(data.flatMap(Object.keys))];
+      return el("table", {}, el("tr", {}, ...cols.map(c => el("th", {}, c))),
+        ...data.map(r => el("tr", {}, ...cols.map(c => cell(r[c])))));
+    }
+    return el("pre", {}, JSON.stringify(data, null, 2));
+  }
+  if (data && typeof data === "object") {
+    const box = el("div");
+    const flat = Object.entries(data).filter(([, v]) => v == null || typeof v !== "object");
+    if (flat.length) box.append(el("table", {}, ...flat.map(([k, v]) => el("tr", {}, el("th", {}, k), cell(v)))));
+    for (const [k, v] of Object.entries(data)) {
+      if (v == null || typeof v !== "object") continue;
+      box.append(el(depth ? "h4" : "h3", {}, k), render(v, depth + 1));
+    }
+    return box;
+  }
+  return el("pre", {}, String(data));
+}
+
+async function show(fn) {
+  main.replaceChildren(el("p", {}, "Loading…"));
+  try { main.replaceChildren(...[].concat(await fn())); }
+  catch (e) { main.replaceChildren(el("p", { class: "err" }, e.message)); }
+}
+
+const tabs = {
+  Usage: async () => render(await api("/admin/usage")),
+  Billing: async () => {
+    const f = el("form", { class: "row" },
+      el("label", {}, "From", el("input", { name: "from", type: "date" })),
+      el("label", {}, "To", el("input", { name: "to", type: "date" })),
+      el("label", {}, "Client", el("input", { name: "client" })),
+      el("button", {}, "Show"));
+    const out = el("div");
+    const csv = el("a", {}, "Download CSV");
+    const run = async () => {
+      const q = new URLSearchParams([...new FormData(f)].filter(([, v]) => v)).toString();
+      csv.href = "/admin/billing/export.csv" + (q ? "?" + q : "");
+      out.replaceChildren(el("p", {}, "Loading…"));
+      try { out.replaceChildren(render(await api("/admin/billing/summary" + (q ? "?" + q : "")))); }
+      catch (e) { out.replaceChildren(el("p", { class: "err" }, e.message)); }
+    };
+    f.addEventListener("submit", e => { e.preventDefault(); run(); });
+    run();
+    return [f, csv, out];
+  },
+  Keys: async () => {
+    const { keys } = await api("/admin/keys");
+    const msg = el("p");
+    const list = (keys || []).map(k => ({ ...k, "": el("button", { onclick: async () => {
+      if (!confirm(`Delete key ${k.id}?`)) return;
+      try { await api(`/admin/keys/${encodeURIComponent(k.id)}`, { method: "DELETE" }); show(tabs.Keys); }
+      catch (e) { msg.className = "err"; msg.textContent = e.message; }
+    } }, "Delete") }));
+    const table = el("table");
+    if (list.length) {
+      const cols = [...new Set(list.flatMap(Object.keys))];
+      table.append(el("tr", {}, ...cols.map(c => el("th", {}, c))),
+        ...list.map(r => el("tr", {}, ...cols.map(c => r[c] instanceof Node ? el("td", {}, r[c]) : cell(r[c])))));
+    }
+    const f = el("form", { class: "row" },
+      el("label", {}, "ID", el("input", { name: "id", required: "" })),
+      el("label", {}, "Client", el("input", { name: "client" })),
+      el("label", {}, "Team", el("input", { name: "team" })),
+      el("label", {}, "Allowed models (comma)", el("input", { name: "allowed_models" })),
+      el("label", {}, "RPM", el("input", { name: "rpm_limit", type: "number", min: "0" })),
+      el("label", {}, "TPM", el("input", { name: "tpm_limit", type: "number", min: "0" })),
+      el("label", {}, "Max spend USD", el("input", { name: "max_spend_usd", type: "number", min: "0", step: "0.01" })),
+      el("label", {}, "Expires (RFC3339)", el("input", { name: "expires_at" })),
+      el("label", {}, "Secret (new keys)", el("input", { name: "secret", type: "password", autocomplete: "new-password" })),
+      el("button", {}, "Save key"));
+    f.addEventListener("submit", async e => {
+      e.preventDefault();
+      const d = Object.fromEntries([...new FormData(f)].filter(([, v]) => v !== ""));
+      for (const n of ["rpm_limit", "tpm_limit", "max_spend_usd"]) if (d[n] != null) d[n] = Number(d[n]);
+      if (d.allowed_models) d.allowed_models = d.allowed_models.split(",").map(s => s.trim()).filter(Boolean);
+      try { await api("/admin/keys", { method: "POST", body: JSON.stringify(d) }); show(tabs.Keys); }
+      catch (err) { msg.className = "err"; msg.textContent = err.message; }
+    });
+    return [list.length ? table : el("p", {}, "(no keys)"), el("h3", {}, "Add or update a key"), f, msg];
+  },
+  Pools: async () => render(await api("/admin/pools")),
+  Customers: async () => render(await api("/admin/customers")),
+  Reload: async () => {
+    const msg = el("p");
+    const b = el("button", { onclick: async () => {
+      try { await api("/admin/reload", { method: "POST" }); msg.className = "ok"; msg.textContent = "Config reloaded."; }
+      catch (e) { msg.className = "err"; msg.textContent = e.message; }
+    } }, "Reload config from disk");
+    return [el("p", {}, "Re-reads the gateway's config file and swaps it in atomically. Runtime key changes not in the file are lost."), b, msg];
+  },
+};
+
+const nav = document.getElementById("tabs");
+for (const name of Object.keys(tabs)) {
+  nav.append(el("button", { onclick: e => {
+    for (const b of nav.children) b.classList.toggle("on", b === e.target);
+    show(tabs[name]);
+  } }, name));
+}
+nav.firstChild.click();
+api("/admin/ui/me").then(m => { document.getElementById("who").textContent = m.email || m.name || m.sub; }).catch(() => {});
+</script>
+</body>
+</html>
