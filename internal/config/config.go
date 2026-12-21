@@ -60,7 +60,10 @@ type ModelConfig struct {
 	UpstreamModel string `json:"upstream_model,omitempty"`
 	// APIKeyEnv optionally resolves a Bearer token from env for upstream auth.
 	APIKeyEnv string `json:"api_key_env,omitempty"`
-	// TimeoutSec overrides the upstream HTTP timeout (0 uses provider default).
+	// TimeoutSec overrides the upstream timeout (0 uses the provider default).
+	// For openai/embeddings models it bounds only the wait for response
+	// headers, so a long streamed completion is never cut off mid-stream; for
+	// decision and comfyui models it bounds the whole request.
 	TimeoutSec float64 `json:"timeout_sec,omitempty"`
 
 	// ComfyUI-specific fields (when Kind == "comfyui")
@@ -77,7 +80,8 @@ type ProviderConfig struct {
 	pool.Spec
 	// APIKeyEnv optionally resolves a Bearer token from env for upstream auth.
 	APIKeyEnv string `json:"api_key_env,omitempty"`
-	// TimeoutSec overrides the upstream HTTP timeout (0 uses provider default).
+	// TimeoutSec bounds the wait for the upstream's response headers (0 uses
+	// the default 120s). A streamed body that has started is never cut off by it.
 	TimeoutSec float64 `json:"timeout_sec,omitempty"`
 	// DiscoveryTTLSec caches GET /v1/models discovery per provider (default 30s; <0 disables discovery).
 	DiscoveryTTLSec float64 `json:"discovery_ttl_sec,omitempty"`

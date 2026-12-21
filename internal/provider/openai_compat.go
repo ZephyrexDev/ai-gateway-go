@@ -40,11 +40,7 @@ func NewOpenAICompat(name string, m config.ModelConfig, httpClient *http.Client,
 	}
 	c := httpClient
 	if c == nil {
-		timeout := 120 * time.Second
-		if m.TimeoutSec > 0 {
-			timeout = time.Duration(m.TimeoutSec * float64(time.Second))
-		}
-		c = &http.Client{Timeout: timeout}
+		c = newStreamingClient(upstreamTimeout(m.TimeoutSec, defaultUpstreamTimeout))
 	}
 	kind := m.Kind
 	if kind == "" {

@@ -46,11 +46,7 @@ func NewPrefixProvider(name string, cfg config.ProviderConfig, httpClient *http.
 	}
 	c := httpClient
 	if c == nil {
-		timeout := 120 * time.Second
-		if cfg.TimeoutSec > 0 {
-			timeout = time.Duration(cfg.TimeoutSec * float64(time.Second))
-		}
-		c = &http.Client{Timeout: timeout}
+		c = newStreamingClient(upstreamTimeout(cfg.TimeoutSec, defaultUpstreamTimeout))
 	}
 	ttl := defaultDiscoveryTTL
 	disable := false
