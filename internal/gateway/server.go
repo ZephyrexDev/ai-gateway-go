@@ -15,7 +15,6 @@ import (
 	"mime"
 	"mime/multipart"
 	"net/http"
-	"net/http/httptest"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -437,16 +436,6 @@ func checkModelAccess(w http.ResponseWriter, r *http.Request, model string) bool
 	return true
 }
 
-func copyResponse(dst http.ResponseWriter, src *httptest.ResponseRecorder) {
-	for k, vals := range src.Header() {
-		for _, v := range vals {
-			dst.Header().Add(k, v)
-		}
-	}
-	dst.WriteHeader(src.Code)
-	_, _ = dst.Write(src.Body.Bytes())
-}
-
 func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	raw, model, err := readBodyAndModel(r)
 	if err != nil {
@@ -467,8 +456,8 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var lastRec *httptest.ResponseRecorder
-	for i, candidate := range chain {
+	var lastFail *fallbackWriter
+	for _, candidate := range chain {
 		if !auth.FromContext(r.Context()).AllowsModel(candidate) {
 			continue
 		}
@@ -476,20 +465,15 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			continue
 		}
-		if i == len(chain)-1 && lastRec == nil {
-			p.HandleChat(w, r, raw)
-			return
+		fw := newFallbackWriter(w)
+		p.HandleChat(fw, r, raw)
+		if !fw.failed() {
+			return // answered (streamed through as it came), or the client left
 		}
-		rec := httptest.NewRecorder()
-		p.HandleChat(rec, r, raw)
-		lastRec = rec
-		if rec.Code < 500 {
-			copyResponse(w, rec)
-			return
-		}
+		lastFail = fw
 	}
-	if lastRec != nil {
-		copyResponse(w, lastRec)
+	if lastFail != nil {
+		lastFail.replay()
 		return
 	}
 	provider.WriteError(w, http.StatusNotFound, fmt.Sprintf("model %q not found; see GET /v1/models", model))
@@ -505,7 +489,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	chain := s.modelChain(model)
-	var lastRec *httptest.ResponseRecorder
+	var lastFail *fallbackWriter
 	for _, candidate := range chain {
 		if !auth.FromContext(r.Context()).AllowsModel(candidate) {
 			continue
@@ -514,16 +498,15 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		if !ok {
 			continue
 		}
-		rec := httptest.NewRecorder()
-		provider.ServeAnthropicViaChat(rec, r, p, raw)
-		lastRec = rec
-		if rec.Code < 500 {
-			copyResponse(w, rec)
+		fw := newFallbackWriter(w)
+		provider.ServeAnthropicViaChat(fw, r, p, raw)
+		if !fw.failed() {
 			return
 		}
+		lastFail = fw
 	}
-	if lastRec != nil {
-		copyResponse(w, lastRec)
+	if lastFail != nil {
+		lastFail.replay()
 		return
 	}
 	provider.WriteError(w, http.StatusNotFound, fmt.Sprintf("model %q not found; see GET /v1/models", model))
@@ -618,8 +601,8 @@ func (s *Server) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 		p.HandleAudioSpeech(w, r, raw)
 		return
 	}
-	var lastRec *httptest.ResponseRecorder
-	for i, candidate := range chain {
+	var lastFail *fallbackWriter
+	for _, candidate := range chain {
 		if !auth.FromContext(r.Context()).AllowsModel(candidate) {
 			continue
 		}
@@ -627,20 +610,15 @@ func (s *Server) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			continue
 		}
-		if i == len(chain)-1 && lastRec == nil {
-			p.HandleAudioSpeech(w, r, raw)
+		fw := newFallbackWriter(w)
+		p.HandleAudioSpeech(fw, r, raw)
+		if !fw.failed() {
 			return
 		}
-		rec := httptest.NewRecorder()
-		p.HandleAudioSpeech(rec, r, raw)
-		lastRec = rec
-		if rec.Code < 500 {
-			copyResponse(w, rec)
-			return
-		}
+		lastFail = fw
 	}
-	if lastRec != nil {
-		copyResponse(w, lastRec)
+	if lastFail != nil {
+		lastFail.replay()
 		return
 	}
 	provider.WriteError(w, http.StatusNotFound, fmt.Sprintf("model %q not found; see GET /v1/models", model))
@@ -708,8 +686,8 @@ func (s *Server) handleAudioMultipart(w http.ResponseWriter, r *http.Request, ki
 		p.HandleAudioMultipart(w, r, kind, path, raw, ct)
 		return
 	}
-	var lastRec *httptest.ResponseRecorder
-	for i, candidate := range chain {
+	var lastFail *fallbackWriter
+	for _, candidate := range chain {
 		if !auth.FromContext(r.Context()).AllowsModel(candidate) {
 			continue
 		}
@@ -717,20 +695,15 @@ func (s *Server) handleAudioMultipart(w http.ResponseWriter, r *http.Request, ki
 		if !ok {
 			continue
 		}
-		if i == len(chain)-1 && lastRec == nil {
-			p.HandleAudioMultipart(w, r, kind, path, raw, ct)
+		fw := newFallbackWriter(w)
+		p.HandleAudioMultipart(fw, r, kind, path, raw, ct)
+		if !fw.failed() {
 			return
 		}
-		rec := httptest.NewRecorder()
-		p.HandleAudioMultipart(rec, r, kind, path, raw, ct)
-		lastRec = rec
-		if rec.Code < 500 {
-			copyResponse(w, rec)
-			return
-		}
+		lastFail = fw
 	}
-	if lastRec != nil {
-		copyResponse(w, lastRec)
+	if lastFail != nil {
+		lastFail.replay()
 		return
 	}
 	provider.WriteError(w, http.StatusNotFound, fmt.Sprintf("model %q not found; see GET /v1/models", model))
