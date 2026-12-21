@@ -4,6 +4,7 @@ package gateway
 
 import (
 	"bytes"
+	"fmt"
 	"net/http"
 )
 
@@ -52,9 +53,14 @@ func (f *fallbackWriter) Write(p []byte) (int, error) {
 		f.WriteHeader(http.StatusOK)
 	}
 	if f.committed {
-		return f.dst.Write(p)
+		n, err := f.dst.Write(p)
+		if err != nil {
+			return n, fmt.Errorf("write response: %w", err)
+		}
+		return n, nil
 	}
-	return f.buf.Write(p)
+	n, _ := f.buf.Write(p) // bytes.Buffer.Write never returns an error
+	return n, nil
 }
 
 // Flush passes through once committed, so SSE chunks reach the client as
