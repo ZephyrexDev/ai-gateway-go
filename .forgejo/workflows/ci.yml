@@ -24,8 +24,14 @@ jobs:
     env:
       GOLANGCI_LINT_VERSION: v2.14.0
     steps:
+      # A plain git fetch: actions/checkout is a node action, and the golang image
+      # has no node (run 1: "executable file `node` not found").
       - name: Check out
-        uses: https://code.forgejo.org/actions/checkout@v4
+        run: |
+          git init -q .
+          git remote add origin "${{ github.server_url }}/${{ github.repository }}.git"
+          git fetch -q --depth 1 origin "${{ github.sha }}"
+          git checkout -q FETCH_HEAD
 
       - name: Install golangci-lint
         run: |
