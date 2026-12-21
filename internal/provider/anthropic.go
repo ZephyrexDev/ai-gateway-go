@@ -123,7 +123,11 @@ func AnthropicToOpenAI(req AnthropicMessagesRequest) ([]byte, error) {
 	out := map[string]any{
 		"model":    req.Model,
 		"messages": msgs,
-		"stream":   false,
+		"stream":   req.Stream,
+	}
+	if req.Stream {
+		// Ask for a final usage chunk so a streamed call is still billed.
+		out["stream_options"] = map[string]any{"include_usage": true}
 	}
 	if req.MaxTokens > 0 {
 		out["max_tokens"] = req.MaxTokens
@@ -253,6 +257,12 @@ func ServeAnthropicViaChat(w http.ResponseWriter, r *http.Request, p Provider, r
 	oaiBody, err := AnthropicToOpenAI(areq)
 	if err != nil {
 		WriteError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if areq.Stream {
+		sw := newAnthropicStreamWriter(w, areq.Model)
+		p.HandleChat(sw, r, oaiBody)
+		sw.finish()
 		return
 	}
 	rec := httptest.NewRecorder()
