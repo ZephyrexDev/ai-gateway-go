@@ -20,4 +20,6 @@ jobs:
         with:
           version: v2.14.0
           install-only: true
+      # ubuntu-latest ships Postgres binaries; a throwaway one for the pgusage integration test.
+      - run: echo "AI_GATEWAY_PG_TEST_DSN=$(bash scripts/pg-test-db.sh start /tmp/pgtest)" >> "$GITHUB_ENV"
       - run: make check GOLANGCI_LINT="$(command -v golangci-lint)"

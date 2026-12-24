@@ -7,6 +7,7 @@ package gateway
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"mime"
 	"mime/multipart"
 	"net/http"
+	"os"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -41,6 +43,9 @@ type Options struct {
 	ExtraMW      []middleware.Middleware
 	// ReloadFn is invoked by POST /admin/reload when running under a Reloadable wrapper.
 	ReloadFn func() error
+	// Getenv resolves environment references such as usage.postgres.dsn_env
+	// (nil: os.Getenv).
+	Getenv func(string) string
 }
 
 // AllEnabled returns Options with every subsystem turned on.
@@ -75,15 +80,16 @@ func New(cfg *config.GatewayConfig, opts Options) (*Server, error) {
 			return nil, fmt.Errorf("init admin UI: %w", err)
 		}
 	}
-	tracker, err := usage.NewTracker(cfg.Usage.LogPath, calc, authMgr.RecordUsage)
+	tracker, err := openTracker(context.Background(), cfg.Usage, calc, authMgr.RecordUsage, opts.Getenv)
 	if err != nil {
 		return nil, fmt.Errorf("init usage tracker: %w", err)
 	}
-	authMgr.SeedTotals(
-		tracker.KeyTokenTotals(),
-		tracker.KeySpendTotals(),
-		tracker.CustomerCycleSpendTotals(time.Now()),
-	)
+	cycleSpend, err := tracker.CustomerCycleSpendTotals(context.Background(), time.Now())
+	if err != nil {
+		_ = tracker.Close() // the seed error is the one worth reporting
+		return nil, fmt.Errorf("seed customer cycle spend: %w", err)
+	}
+	authMgr.SeedTotals(tracker.KeyTokenTotals(), tracker.KeySpendTotals(), cycleSpend)
 
 	reg, err := provider.BuildRegistry(cfg, opts.HTTPClient, tracker)
 	if err != nil {
@@ -187,6 +193,53 @@ func NewReloadable(cfgPath string, opts Options) (*Reloadable, error) {
 		return nil, err
 	}
 	return r, nil
+}
+
+// openTracker opens the configured usage backend and the tracker over it.
+// A reload opens a fresh tracker before the previous one is closed, so with
+// the postgres backend the new totals can miss the old writer's last unflushed
+// batch (at most flush_interval_ms of traffic) until the next restart.
+func openTracker(ctx context.Context, uc config.UsageConfig, calc *billing.Calculator, hook usage.Hook, getenv func(string) string) (*usage.Tracker, error) {
+	if uc.UsageBackend() != "postgres" {
+		var b usage.Backend // nil without a log path: memory only
+		if uc.LogPath != "" {
+			j, err := usage.OpenJSONL(uc.LogPath)
+			if err != nil {
+				return nil, fmt.Errorf("open jsonl usage ledger: %w", err)
+			}
+			b = j
+		}
+		t, err := usage.NewTrackerWithBackend(ctx, b, calc, hook)
+		if err != nil {
+			return nil, fmt.Errorf("open jsonl usage tracker: %w", err)
+		}
+		return t, nil
+	}
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	pc := uc.Postgres
+	dsn := strings.TrimSpace(getenv(pc.DSNEnv))
+	if dsn == "" {
+		return nil, fmt.Errorf("usage.postgres.dsn_env %s is unset or empty", pc.DSNEnv)
+	}
+	b, err := usage.OpenPostgres(ctx, usage.PostgresOptions{
+		DSN:           dsn,
+		Table:         pc.Table,
+		BatchSize:     pc.BatchSize,
+		QueueSize:     pc.QueueSize,
+		FlushInterval: time.Duration(pc.FlushIntervalMs) * time.Millisecond,
+		SpoolPath:     pc.SpoolPath,
+		MaxConns:      pc.MaxConns,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("open postgres usage backend: %w", err)
+	}
+	t, err := usage.NewTrackerWithBackend(ctx, b, calc, hook)
+	if err != nil {
+		return nil, fmt.Errorf("open postgres usage tracker: %w", err)
+	}
+	return t, nil
 }
 
 // Current returns the active Server snapshot.
@@ -333,7 +386,11 @@ func (s *Server) handleAdminBillingSummary(w http.ResponseWriter, r *http.Reques
 		provider.WriteError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	rep := s.Tracker.BillingReport(q.Get("client"), from, to)
+	rep, err := s.Tracker.BillingReport(r.Context(), q.Get("client"), from, to)
+	if err != nil {
+		provider.WriteError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
 	provider.WriteJSON(w, http.StatusOK, rep)
 }
 
@@ -349,7 +406,11 @@ func (s *Server) handleAdminBillingCSV(w http.ResponseWriter, r *http.Request) {
 		provider.WriteError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	rep := s.Tracker.BillingReport(q.Get("client"), from, to)
+	rep, err := s.Tracker.BillingReport(r.Context(), q.Get("client"), from, to)
+	if err != nil {
+		provider.WriteError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 	w.Header().Set("Content-Disposition", `attachment; filename="ai-gateway-billing.csv"`)
 	w.WriteHeader(http.StatusOK)

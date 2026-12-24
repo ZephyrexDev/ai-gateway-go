@@ -18,6 +18,7 @@ import (
 
 	"github.com/ZephyrexDev/ai-gateway-go/internal/config"
 	"github.com/ZephyrexDev/ai-gateway-go/internal/gateway"
+	"github.com/ZephyrexDev/ai-gateway-go/internal/usage"
 )
 
 func main() {
@@ -49,7 +50,13 @@ func run(rawArgs []string) int {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			return 1
 		}
-		cfg.Usage.LogPath = "" // validate must be read-only and never mkdir log paths
+		if cfg.Usage.UsageBackend() == "postgres" && !usage.PostgresAvailable() {
+			fmt.Fprintf(os.Stderr, "invalid config: %v\n", usage.ErrPostgresNotBuilt)
+			return 1
+		}
+		// validate must be read-only: never mkdir log paths or connect to Postgres.
+		cfg.Usage.LogPath = ""
+		cfg.Usage.Backend = ""
 		srv, err := gateway.New(cfg, gateway.AllEnabled())
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "invalid config: %v\n", err)

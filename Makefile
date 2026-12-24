@@ -4,6 +4,9 @@ SHELL := /usr/bin/env bash
 .DEFAULT_GOAL := check
 
 GOLANGCI_LINT ?= golangci-lint
+# The optional Postgres backend is behind a build tag; vet, lint and test with
+# it on (a superset of the default build) and build both variants.
+GOTAGS ?= postgres
 COVER_FILE := /tmp/ai-gateway-go-cover.out
 
 .PHONY: check tidy fmt vet lint test build
@@ -22,12 +25,13 @@ fmt:
 
 vet:
 	go vet ./...
+	go vet -tags $(GOTAGS) ./...
 
 lint:
-	$(GOLANGCI_LINT) run ./...
+	$(GOLANGCI_LINT) run --build-tags $(GOTAGS) ./...
 
 test:
-	@go test -race -coverpkg=./... -coverprofile=$(COVER_FILE) ./...
+	@go test -race -tags $(GOTAGS) -coverpkg=./... -coverprofile=$(COVER_FILE) ./...
 	@total="$$(go tool cover -func=$(COVER_FILE) | awk '/^total:/ {gsub(/%/, "", $$3); print $$3}')"; \
 	rm -f $(COVER_FILE); \
 	baseline="$$(tr -d '[:space:]' < .coverage-baseline)"; \
@@ -36,5 +40,6 @@ test:
 
 build:
 	go build ./...
+	go build -tags $(GOTAGS) ./...
 
 check: tidy fmt vet lint test build

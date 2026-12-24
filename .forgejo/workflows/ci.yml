@@ -38,5 +38,12 @@ jobs:
           curl -sSfL --ipv4 https://raw.githubusercontent.com/golangci/golangci-lint/HEAD/install.sh \
             | sh -s -- -b /usr/local/bin "${GOLANGCI_LINT_VERSION}"
 
+      # A throwaway Postgres for the pgusage integration test (initdb refuses root).
+      - name: Start a test Postgres
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends postgresql >/dev/null
+          echo "AI_GATEWAY_PG_TEST_DSN=$(runuser -u postgres -- bash -s start /tmp/pgtest < scripts/pg-test-db.sh)" >> "$GITHUB_ENV"
+
       - name: make check
         run: make check GOLANGCI_LINT=/usr/local/bin/golangci-lint

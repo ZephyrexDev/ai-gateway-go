@@ -1,6 +1,6 @@
 # ai-gateway-go
 
-Unified, zero-dependency Go AI & MCP gateway with full headless Bifrost parity — combining multi-tenant MCP routing, TOON response compression, tiered/weighted failover scheduling across all model classes, virtual API keys with ACLs/rate-limits/budgets, durable per-key usage tracking, Prometheus metrics, and SIGHUP/API hot reload in a single static binary.
+Unified, dependency-free (optional Postgres) Go AI & MCP gateway with full headless Bifrost parity — combining multi-tenant MCP routing, TOON response compression, tiered/weighted failover scheduling across all model classes, virtual API keys with ACLs/rate-limits/budgets, durable per-key usage tracking, Prometheus metrics, and SIGHUP/API hot reload in a single static binary.
 
 Supersedes:
 - `mcp-gateway` (formerly `toon-proxy`)
@@ -9,12 +9,16 @@ Supersedes:
 
 ## Architecture
 
-Zero external Go dependencies (`go.mod` is stdlib-only):
+The default build has zero external Go dependencies. The one optional
+dependency, `pgx`, is linked only into binaries built with `-tags postgres`,
+which add the Postgres usage backend (`internal/usage/pgusage`) for high volume:
 
 - **`internal/pool`**: Lock-free top-down tiered scheduler with weighted targets, per-target model overrides, ordered failover on transport/5xx errors, circuit-breaker cooldowns, bounded wait queueing (`queue_timeout_ms`), reservoir tie-breaking, and `max_in_flight` 503 `Retry-After` backpressure — shared across **all** model classes (`openai`, `decision`, `embeddings`, `comfyui`).
 - **`internal/billing`**: Multi-tenant pricing catalog (`input_per_1m_usd`, `cached_input_per_1m_usd`, `output_per_1m_usd`, `image_usd`, `mcp_call_usd`, retail overrides), per-customer `markup_pct`, monthly USD budgets (`monthly_budget_usd`, `soft_budget_pct`, `hard_cap`, `billing_cycle_day`), and invoice-ready JSON & CSV export.
 - **`internal/auth`**: Named virtual API keys (`key_env` / `key_sha256`), `client`/`team`/`tags`, key expiration (`expires_at`), model ACLs, MCP service & `client[.site]` target ACLs, sliding-window RPM/TPM rate limits (`429`), per-key & per-customer USD/token budgets (`402`, `X-AI-Gateway-Budget-Warning`), and admin key protection.
-- **`internal/usage`**: Per-key/client/team/model token (sync + SSE streaming), image, MCP call, cost, and billable USD tracking with durable append-only JSONL ledger persistence and Prometheus `/metrics`.
+- **`internal/usage`**: Per-key/client/team/model token (sync + SSE streaming), image, MCP call, cost, and billable USD tracking with Prometheus `/metrics`, persisted through a backend:
+  - `jsonl` (default) — an append-only ledger replayed into memory at start; simple, for modest volume.
+  - `postgres` (`-tags postgres`) — records queue in memory and one writer `COPY`s them in batches, upserting a daily rollup in the same transaction. Totals and budgets seed from the rollup and billing reports run as SQL, so memory never holds the record history. While Postgres refuses writes, batches spill to a JSONL spool (`spool_path`) and are re-imported when it answers. `/metrics` adds `ai_gateway_usage_pg_{written,spooled,dropped,write_errors}_total` and `ai_gateway_usage_pg_queue_depth`.
 - **`internal/provider`**: Extensible `Provider` interface + `Registry`:
   - `openai` — generic OpenAI-compatible pass-through (Ollama, vLLM, llama-server, OpenAI) with SSE streaming, usage extraction, and `X-AI-Gateway-{Model,Upstream,Tokens,Cost-USD}` headers
   - **Anthropic Messages API** (`POST /v1/messages`) translated onto OpenAI-compatible backends (including `system`, `tools`, `tool_use`, `tool_result`) + `model_aliases` and cross-model `fallback_models` chains
@@ -74,9 +78,39 @@ go build -o ai-gateway ./cmd/ai-gateway
 ./ai-gateway images -c config.json -addr 0.0.0.0:8189
 ```
 
+### Postgres usage backend
+
+```bash
+go build -tags postgres -o ai-gateway ./cmd/ai-gateway
+```
+
+```json
+"usage": {
+  "backend": "postgres",
+  "postgres": {
+    "dsn_env": "AI_GATEWAY_USAGE_DSN",
+    "table": "usage_records",
+    "batch_size": 1000,
+    "flush_interval_ms": 250,
+    "queue_size": 65536,
+    "spool_path": "/var/lib/ai-gateway/usage-spool.jsonl",
+    "max_conns": 4
+  }
+}
+```
+
+The connection string comes from the environment variable `dsn_env` names
+(libpq `key=value` or a `postgres://` URL), never from the config file. The
+gateway creates `<table>` and `<table>_daily` if they are missing, so its role
+needs `CREATE` on the schema. A binary built without the tag refuses
+`"backend": "postgres"` at start and in `validate`.
+
 ## Development
 
 ```bash
-go vet ./...
-go test -race ./...
+make check   # tidy, gofmt, vet, golangci-lint, race tests + coverage ratchet, build
 ```
+
+`make` vets, lints and tests with `-tags postgres` (a superset of the default
+build) and builds both variants. The Postgres integration test runs only when
+`AI_GATEWAY_PG_TEST_DSN` names a disposable database.

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -82,8 +83,68 @@ func (o *OIDCConfig) validate() error {
 
 // UsageConfig configures per-key usage tracking and persistence.
 type UsageConfig struct {
+	// Backend selects where usage records persist: "jsonl" (the default; LogPath,
+	// replayed into memory at start) or "postgres" (Postgres answers reports
+	// itself, for high volume; needs a binary built with -tags postgres).
+	Backend string `json:"backend,omitempty"`
 	// LogPath is an optional append-only JSONL file for durable usage & budget persistence.
 	LogPath string `json:"log_path,omitempty"`
+	// Postgres configures the "postgres" backend.
+	Postgres *PostgresUsageConfig `json:"postgres,omitempty"`
+}
+
+// PostgresUsageConfig configures the optional Postgres usage backend.
+type PostgresUsageConfig struct {
+	// DSNEnv names the environment variable holding the connection string
+	// (libpq key=value or postgres:// URL). The DSN itself never sits in config.
+	DSNEnv string `json:"dsn_env"`
+	// Table is the raw record table (default "usage_records"); the daily
+	// rollup is Table+"_daily".
+	Table string `json:"table,omitempty"`
+	// BatchSize is the most records written in one COPY (default 1000).
+	BatchSize int `json:"batch_size,omitempty"`
+	// QueueSize is the buffer between requests and the writer (default 65536).
+	QueueSize int `json:"queue_size,omitempty"`
+	// FlushIntervalMs bounds how long a record waits to be written (default 250).
+	FlushIntervalMs int `json:"flush_interval_ms,omitempty"`
+	// SpoolPath is a JSONL file batches spill to while Postgres refuses them;
+	// they are re-imported once it answers. Empty: batches are retried, then dropped
+	// and counted.
+	SpoolPath string `json:"spool_path,omitempty"`
+	// MaxConns caps the connection pool (default 4).
+	MaxConns int `json:"max_conns,omitempty"`
+}
+
+// usageTableRE keeps the table a plain lower-case identifier with room for the
+// "_daily" rollup suffix and index names inside Postgres's 63-byte limit.
+var usageTableRE = regexp.MustCompile(`^[a-z_][a-z0-9_]{0,39}$`)
+
+func (u UsageConfig) validate() error {
+	switch u.UsageBackend() {
+	case "jsonl":
+		return nil
+	case "postgres":
+	default:
+		return fmt.Errorf("usage.backend %q: expected jsonl or postgres", u.Backend)
+	}
+	if u.Postgres == nil || strings.TrimSpace(u.Postgres.DSNEnv) == "" {
+		return errors.New(`usage.backend "postgres" requires usage.postgres.dsn_env`)
+	}
+	if t := u.Postgres.Table; t != "" && !usageTableRE.MatchString(t) {
+		return fmt.Errorf("usage.postgres.table %q must match %s", t, usageTableRE)
+	}
+	if u.Postgres.BatchSize < 0 || u.Postgres.QueueSize < 0 || u.Postgres.FlushIntervalMs < 0 || u.Postgres.MaxConns < 0 {
+		return errors.New("usage.postgres sizes and intervals must not be negative")
+	}
+	return nil
+}
+
+// UsageBackend returns the effective backend name ("jsonl" or "postgres").
+func (u UsageConfig) UsageBackend() string {
+	if strings.TrimSpace(u.Backend) == "" {
+		return "jsonl"
+	}
+	return strings.ToLower(strings.TrimSpace(u.Backend))
 }
 
 // ModelConfig defines one OpenAI-surface model routed by the gateway.
@@ -541,6 +602,9 @@ func Parse(raw []byte, baseDir string) (*GatewayConfig, error) {
 		if err := cfg.Auth.OIDC.validate(); err != nil {
 			return nil, err
 		}
+	}
+	if err := cfg.Usage.validate(); err != nil {
+		return nil, err
 	}
 	if len(cfg.Models) == 0 && len(cfg.Providers) == 0 && len(cfg.MCP.Services) == 0 {
 		return nil, errors.New("config must define at least one model, provider, or mcp service")
