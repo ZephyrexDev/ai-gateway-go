@@ -87,9 +87,10 @@ func (o *OpenAICompat) forward(w http.ResponseWriter, r *http.Request, kind, pat
 	var lastErr error
 	var lastStatus int
 	var lastURL string
+	key := o.pool.AffinityKey(rawBody)
 
 	for attempt := range maxAttempts {
-		u, done, err := o.pool.AdmitContext(r.Context(), tried)
+		u, done, err := o.pool.AdmitKey(r.Context(), tried, key)
 		if err != nil {
 			if errors.Is(err, pool.ErrBusy) {
 				o.RecordUsage(r.Context(), kind, lastURL, http.StatusServiceUnavailable, start, 0, 0, 0, 0)
