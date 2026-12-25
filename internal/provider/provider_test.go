@@ -44,6 +44,46 @@ func TestSystemOneDecisionViaChatAndNative(t *testing.T) {
 	}
 }
 
+func TestSystemOneEmbeddingsSendsTheBareModelUpstream(t *testing.T) {
+	cases := []struct{ name, configured, want string }{
+		{"3-5gb/nomic-embed-text-v1.5", "", "nomic-embed-text-v1.5"},
+		{"3-5gb/nomic-embed-text-v1.5", "nomic-v1.5-q8", "nomic-v1.5-q8"},
+		{"nomic", "", "nomic"},
+	}
+	for _, tc := range cases {
+		var got string
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			got, _ = body["model"].(string)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"object":"list","data":[{"embedding":[0.1]}],"model":"x"}`))
+		}))
+		so, err := NewSystemOne(tc.name, config.ModelConfig{
+			Kind:          "embeddings",
+			UpstreamModel: tc.configured,
+			Spec:          pool.Spec{Upstream: upstream.URL},
+		}, upstream.Client(), nil)
+		if err != nil {
+			t.Fatalf("NewSystemOne: %v", err)
+		}
+		body := []byte(`{"model":"` + tc.name + `","input":"hello"}`)
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/embeddings", bytes.NewReader(body))
+		so.HandleEmbeddings(rec, req, body)
+		upstream.Close()
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: code=%d body=%s", tc.name, rec.Code, rec.Body.String())
+		}
+		if got != tc.want {
+			t.Errorf("%s: upstream model = %q, want %q", tc.name, got, tc.want)
+		}
+		if !strings.Contains(rec.Body.String(), `"model":"`+tc.name+`"`) {
+			t.Errorf("%s: response model not the gateway name: %s", tc.name, rec.Body.String())
+		}
+	}
+}
+
 func TestComfyUIImageGeneration(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {

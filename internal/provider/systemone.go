@@ -27,6 +27,10 @@ type SystemOne struct {
 	kind   string
 	pool   *pool.Pool
 	client *http.Client
+	// upstreamModel is the "model" an embeddings request carries upstream: the
+	// model's upstream_model, else its name without the "<tier>/" prefix the
+	// gateway adds, as the llama.cpp shim knows each model by its bare id.
+	upstreamModel string
 }
 
 // NewSystemOne constructs a decision or embeddings provider.
@@ -55,10 +59,23 @@ func NewSystemOne(name string, m config.ModelConfig, httpClient *http.Client, tr
 			Model:   ModelInfo{ID: name, Object: "model", OwnedBy: "systemone", Kind: kind},
 			Tracker: tracker,
 		},
-		kind:   kind,
-		pool:   p,
-		client: c,
+		kind:          kind,
+		pool:          p,
+		client:        c,
+		upstreamModel: upstreamModelName(name, m.UpstreamModel),
 	}, nil
+}
+
+// upstreamModelName is the model name sent upstream: the configured
+// upstream_model, else the gateway name with its "<tier>/" prefix removed.
+func upstreamModelName(name, configured string) string {
+	if configured != "" {
+		return configured
+	}
+	if _, bare, ok := strings.Cut(name, "/"); ok && bare != "" {
+		return bare
+	}
+	return name
 }
 
 // PoolStatus returns live upstream pool metrics.
@@ -304,6 +321,17 @@ func (s *SystemOne) HandleEmbeddings(w http.ResponseWriter, r *http.Request, raw
 		WriteError(w, http.StatusBadRequest, fmt.Sprintf("model %q is not an embeddings model", s.Model.ID))
 		return
 	}
+	var in map[string]any
+	if err := json.Unmarshal(rawBody, &in); err != nil {
+		WriteError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	in["model"] = s.upstreamModel
+	payload, err := json.Marshal(in)
+	if err != nil {
+		WriteError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
 	tried := make(map[*pool.Upstream]struct{})
 	maxAttempts := s.pool.MaxAttempts()
 	var lastErr error
@@ -319,7 +347,7 @@ func (s *SystemOne) HandleEmbeddings(w http.ResponseWriter, r *http.Request, raw
 		tried[u] = struct{}{}
 		lastURL = u.URL
 
-		req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, u.URL+"/v1/embeddings", bytes.NewReader(rawBody))
+		req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, u.URL+"/v1/embeddings", bytes.NewReader(payload))
 		if err != nil {
 			done()
 			lastErr = err
