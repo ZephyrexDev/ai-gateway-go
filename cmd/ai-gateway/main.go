@@ -37,6 +37,10 @@ func run(rawArgs []string) int {
 	cfgPath := fs.String("config", os.Getenv("AI_GATEWAY_CONFIG"), "path to gateway JSON config (or AI_GATEWAY_CONFIG)")
 	fs.StringVar(cfgPath, "c", os.Getenv("AI_GATEWAY_CONFIG"), "shorthand for --config")
 	addrOverride := fs.String("addr", os.Getenv("AI_GATEWAY_ADDR"), "override listen address (host:port)")
+	bifrostDSNEnv := fs.String("source-dsn-env", "BIFROST_PG_DSN", "import-bifrost: environment variable holding Bifrost's database DSN")
+	bifrostTable := fs.String("source-table", "logs", "import-bifrost: Bifrost's log table")
+	bifrostConfig := fs.String("source-config", "", "import-bifrost: Bifrost's config.json; its logs_store gives the DSN when the env variable is unset")
+	dryRun := fs.Bool("dry-run", false, "import-bifrost: read and map every row, write nothing")
 	_ = fs.Parse(args)
 
 	if *cfgPath == "" {
@@ -68,6 +72,10 @@ func run(rawArgs []string) int {
 		return 0
 	}
 
+	if subcmd == "import-bifrost" {
+		return importBifrost(*cfgPath, bifrostSource{dsnEnv: *bifrostDSNEnv, config: *bifrostConfig, table: *bifrostTable}, *dryRun, os.Getenv)
+	}
+
 	opts := gateway.AllEnabled()
 	switch subcmd {
 	case "serve":
@@ -78,7 +86,7 @@ func run(rawArgs []string) int {
 	case "images":
 		opts = gateway.Options{EnableImages: true}
 	default:
-		fmt.Fprintf(os.Stderr, "unknown subcommand %q (expected: serve, mcp, llm, images, validate)\n", subcmd)
+		fmt.Fprintf(os.Stderr, "unknown subcommand %q (expected: serve, mcp, llm, images, validate, import-bifrost)\n", subcmd)
 		return 2
 	}
 

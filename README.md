@@ -105,6 +105,31 @@ gateway creates `<table>` and `<table>_daily` if they are missing, so its role
 needs `CREATE` on the schema. A binary built without the tag refuses
 `"backend": "postgres"` at start and in `validate`.
 
+### Importing Bifrost's request log
+
+A gateway replacing Bifrost can take over its history. The postgres build's
+`import-bifrost` subcommand reads Bifrost's logstore table (`logs`) and writes
+each completed request into the usage store the config names, through the same
+transaction as live records (raw rows and the daily rollup together):
+
+```bash
+BIFROST_PG_DSN=postgres://… ai-gateway import-bifrost --config config.json --dry-run
+BIFROST_PG_DSN=postgres://… ai-gateway import-bifrost --config config.json
+```
+
+- Each row keeps Bifrost's id as `request_id` `bifrost:<id>`, its virtual key as
+  `key_id` (`anonymous` without one), and `<provider>/<model>` as the model.
+  Tags record `source=bifrost`, the virtual key's name, a fallback attempt's
+  parent and streaming.
+- Chat, text, responses, embeddings, image and audio calls are imported; model
+  lists, files, batches and rows still `processing` are skipped.
+- Rows are read oldest first in batches; a re-run resumes after the last row
+  written and never counts one twice. Run it after Bifrost stops taking
+  traffic. `--source-dsn-env` and `--source-table` override the defaults.
+- On Bifrost's own host, `--source-config <bifrost data dir>/.config/bifrost/config.json`
+  takes the DSN from its `logs_store` instead, so no copy of Bifrost's database
+  password is needed (the environment variable wins when set).
+
 ## Development
 
 ```bash

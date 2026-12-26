@@ -112,6 +112,58 @@ func PostgresAvailable() bool {
 	return pgOpener != nil
 }
 
+// BifrostImportOptions configures a one-time copy of Bifrost's request log
+// (its logstore `logs` table) into the Postgres usage store.
+type BifrostImportOptions struct {
+	// SourceDSN is Bifrost's database; it is read from the environment by the
+	// caller and never stored in the config file.
+	SourceDSN string
+	// SourceTable is Bifrost's log table (default "logs").
+	SourceTable string
+	// Dest is the usage store the rows go to, as the gateway opens it.
+	Dest PostgresOptions
+	// BatchSize is the most rows read and written in one transaction.
+	BatchSize int
+	// DryRun reads and maps every row but writes nothing.
+	DryRun bool
+}
+
+// BifrostImportReport counts what an import read, wrote and skipped.
+type BifrostImportReport struct {
+	Read     int64
+	Imported int64
+	// Skipped counts rows that are not usage: in-flight ("processing") rows and
+	// request types with no gateway kind (model lists, files, batches).
+	Skipped int64
+	// ResumedAfter is the last Bifrost row an earlier import wrote ("" when
+	// this run started from the beginning).
+	ResumedAfter string
+}
+
+// BifrostImporter imports Bifrost's request log.
+type BifrostImporter func(ctx context.Context, o BifrostImportOptions) (BifrostImportReport, error)
+
+var bifrostImporter BifrostImporter
+
+// RegisterBifrostImporter installs the Bifrost importer; pgusage calls it from
+// init, so it exists only in binaries built with -tags postgres.
+func RegisterBifrostImporter(f BifrostImporter) {
+	pgMu.Lock()
+	defer pgMu.Unlock()
+	bifrostImporter = f
+}
+
+// ImportBifrost runs the registered Bifrost importer.
+func ImportBifrost(ctx context.Context, o BifrostImportOptions) (BifrostImportReport, error) {
+	pgMu.Lock()
+	f := bifrostImporter
+	pgMu.Unlock()
+	if f == nil {
+		return BifrostImportReport{}, ErrPostgresNotBuilt
+	}
+	return f(ctx, o)
+}
+
 // OpenPostgres opens the registered Postgres backend.
 func OpenPostgres(ctx context.Context, o PostgresOptions) (Backend, error) {
 	pgMu.Lock()
