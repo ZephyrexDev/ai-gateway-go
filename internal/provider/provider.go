@@ -154,8 +154,14 @@ func BuildRegistry(cfg *config.GatewayConfig, httpClient *http.Client, tracker *
 			err error
 		)
 		switch m.Kind {
-		case "openai", "audio":
+		case "openai":
 			p, err = NewOpenAICompat(name, m, httpClient, tracker)
+		case "audio":
+			if m.AudioAPI == "" || m.AudioAPI == "openai" {
+				p, err = NewOpenAICompat(name, m, httpClient, tracker)
+			} else {
+				p, err = NewAudioBridge(name, m, httpClient, tracker)
+			}
 		case "decision", "embeddings", "":
 			p, err = NewSystemOne(name, m, httpClient, tracker)
 		case "comfyui":

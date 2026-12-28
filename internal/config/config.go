@@ -168,6 +168,24 @@ type ModelConfig struct {
 	// decision and comfyui models it bounds the whole request.
 	TimeoutSec float64 `json:"timeout_sec,omitempty"`
 
+	// Audio fields (when Kind == "audio"). AudioAPI names the upstream's own API:
+	//   - "openai" (default): OpenAI /v1/audio/* as is (Speaches, faster-whisper-server,
+	//     LocalAI, Kokoro-FastAPI, openedai-speech, Chatterbox, Orpheus-FastAPI, vLLM)
+	//   - "whisper_cpp": whisper.cpp's server (POST /inference), speech to text
+	//   - "piper": Piper's HTTP server (POST / with JSON), text to speech
+	//   - "coqui": Coqui TTS's tts-server (GET /api/tts), text to speech
+	//   - "xtts": xtts-api-server (POST /tts_to_audio/), text to speech
+	//   - "wyoming": the Wyoming protocol over tcp://host:port (Home Assistant's
+	//     faster-whisper and piper add-ons), both directions
+	AudioAPI string `json:"audio_api,omitempty"`
+	// Voice is the voice or speaker used when a speech request names none.
+	Voice string `json:"voice,omitempty"`
+	// Language is the language sent when a request names none (coqui, xtts, wyoming).
+	Language string `json:"language,omitempty"`
+	// FFmpeg is the ffmpeg binary used for audio formats an upstream cannot produce
+	// or read (default "ffmpeg" on PATH; without it only wav and pcm are served).
+	FFmpeg string `json:"ffmpeg,omitempty"`
+
 	// ComfyUI-specific fields (when Kind == "comfyui")
 	ComfyUIURL string              `json:"comfyui_url,omitempty"`
 	Workflow   string              `json:"workflow,omitempty"`

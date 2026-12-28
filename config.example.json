@@ -77,6 +77,23 @@
     "bge-m3": {
       "kind": "embeddings",
       "upstreams": ["http://198.51.100.29:8082"]
+    },
+    "whisper-cpp/large-v3": {
+      "kind": "audio",
+      "audio_api": "whisper_cpp",
+      "upstreams": ["http://198.51.100.40:8080"]
+    },
+    "piper/amy": {
+      "kind": "audio",
+      "audio_api": "piper",
+      "voice": "en_US-amy-medium",
+      "upstreams": ["http://198.51.100.40:5000"]
+    },
+    "wyoming/whisper": {
+      "kind": "audio",
+      "audio_api": "wyoming",
+      "language": "en",
+      "upstreams": ["tcp://198.51.100.41:10300"]
     }
   },
   "providers": {
