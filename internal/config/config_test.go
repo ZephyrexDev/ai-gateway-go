@@ -69,3 +69,34 @@ func TestConfigParseLoadAndValidation(t *testing.T) {
 		t.Fatal("expected invalid target format error")
 	}
 }
+
+func TestTokenAuthValidation(t *testing.T) {
+	base := func(tokenAuth string) string {
+		return `{
+			"auth": {
+				"virtual_keys": [{"id": "readers", "token_only": true, "allowed_mcp_services": ["netbox"]}],
+				"token_auth": ` + tokenAuth + `
+			},
+			"mcp": {"services": {"netbox": {"url": "http://netbox/mcp"}}}
+		}`
+	}
+	good := `{"issuer": "https://auth.example/application/o/ai-gateway/", "audiences": ["gw"], "groups": [{"group": "AI Readers", "key_id": "readers"}]}`
+	cfg, err := Parse([]byte(base(good)), t.TempDir())
+	if err != nil {
+		t.Fatalf("valid token_auth: %v", err)
+	}
+	if ta := cfg.Auth.TokenAuth; ta == nil || ta.Groups[0].KeyID != "readers" || !cfg.Auth.VirtualKeys[0].TokenOnly {
+		t.Fatalf("token_auth not parsed: %+v", cfg.Auth)
+	}
+	for name, ta := range map[string]string{
+		"no issuer":   `{"audiences": ["gw"], "groups": [{"group": "g", "key_id": "readers"}]}`,
+		"no audience": `{"issuer": "https://a/", "groups": [{"group": "g", "key_id": "readers"}]}`,
+		"no groups":   `{"issuer": "https://a/", "audiences": ["gw"]}`,
+		"unknown key": `{"issuer": "https://a/", "audiences": ["gw"], "groups": [{"group": "g", "key_id": "nope"}]}`,
+		"empty group": `{"issuer": "https://a/", "audiences": ["gw"], "groups": [{"group": "", "key_id": "readers"}]}`,
+	} {
+		if _, err := Parse([]byte(base(ta)), t.TempDir()); err == nil {
+			t.Errorf("%s: expected a validation error", name)
+		}
+	}
+}

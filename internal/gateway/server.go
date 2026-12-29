@@ -29,6 +29,7 @@ import (
 	"github.com/ZephyrexDev/ai-gateway-go/internal/mcp"
 	"github.com/ZephyrexDev/ai-gateway-go/internal/middleware"
 	"github.com/ZephyrexDev/ai-gateway-go/internal/provider"
+	"github.com/ZephyrexDev/ai-gateway-go/internal/tokenauth"
 	"github.com/ZephyrexDev/ai-gateway-go/internal/usage"
 )
 
@@ -74,6 +75,23 @@ func New(cfg *config.GatewayConfig, opts Options) (*Server, error) {
 		return nil, fmt.Errorf("init auth manager: %w", err)
 	}
 	authMgr.ConfigureAnonymous(cfg.Auth.AllowAnonymous, cfg.Auth.AnonymousKeyID)
+	var tokenVerifier middleware.TokenVerifier // stays a nil interface unless token_auth is set
+	if ta := cfg.Auth.TokenAuth; ta != nil {
+		if err := authMgr.ConfigureTokenGroups(ta.Groups); err != nil {
+			return nil, fmt.Errorf("init token auth: %w", err)
+		}
+		v, err := tokenauth.New(tokenauth.Config{
+			Issuer:          ta.Issuer,
+			Audiences:       ta.Audiences,
+			GroupsClaim:     ta.GroupsClaim,
+			UserClaim:       ta.UserClaim,
+			RefreshInterval: time.Duration(ta.KeysRefreshMinutes) * time.Minute,
+		}, opts.HTTPClient)
+		if err != nil {
+			return nil, fmt.Errorf("init token auth: %w", err)
+		}
+		tokenVerifier = v
+	}
 	var ui *adminui.OIDC
 	if cfg.Auth.OIDC != nil {
 		if ui, err = adminui.New(*cfg.Auth.OIDC, opts.HTTPClient); err != nil {
@@ -159,7 +177,7 @@ func New(cfg *config.GatewayConfig, opts Options) (*Server, error) {
 	mws := []middleware.Middleware{
 		middleware.RequestID(),
 		middleware.MaxBody(cfg.Server.MaxBodyMB << 20),
-		middleware.VirtualKeyAuth(authMgr),
+		middleware.VirtualKeyAuth(authMgr, tokenVerifier),
 		middleware.Logging(opts.Logger),
 	}
 	mws = append(mws, opts.ExtraMW...)

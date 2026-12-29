@@ -43,6 +43,53 @@ type AuthConfig struct {
 	// OIDC, when set, serves the browser admin UI at /admin/ui/ behind an
 	// OpenID Connect sign-in (Authentik). The admin Bearer key keeps working.
 	OIDC *OIDCConfig `json:"oidc,omitempty"`
+	// TokenAuth, when set, also admits callers on /v1 and /mcp that present an
+	// access token (JWT) signed by an OpenID Connect provider such as Authentik.
+	// The caller's groups pick a virtual key from Groups, whose permissions apply.
+	TokenAuth *TokenAuthConfig `json:"token_auth,omitempty"`
+}
+
+// TokenAuthConfig accepts identity-provider access tokens as API credentials.
+type TokenAuthConfig struct {
+	// Issuer is the token's iss and the discovery base; for Authentik
+	// https://<authentik>/application/o/<application slug>/ (trailing slash included).
+	Issuer string `json:"issuer"`
+	// Audiences lists accepted aud values: the OAuth2 providers' client ids.
+	Audiences []string `json:"audiences"`
+	// GroupsClaim names the groups claim (default "groups").
+	GroupsClaim string `json:"groups_claim,omitempty"`
+	// UserClaim names the claim recorded as the usage "user" tag
+	// (default "preferred_username", falling back to "sub").
+	UserClaim string `json:"user_claim,omitempty"`
+	// Groups maps provider groups to virtual keys, first match wins; a caller in
+	// none of them is refused.
+	Groups []auth.GroupKey `json:"groups"`
+	// KeysRefreshMinutes re-reads the provider's signing keys (default 60).
+	KeysRefreshMinutes int `json:"keys_refresh_minutes,omitempty"`
+}
+
+func (t *TokenAuthConfig) validate(keys []auth.KeySpec) error {
+	switch {
+	case strings.TrimSpace(t.Issuer) == "":
+		return errors.New("auth.token_auth.issuer is required")
+	case len(t.Audiences) == 0:
+		return errors.New("auth.token_auth.audiences needs at least one client id")
+	case len(t.Groups) == 0:
+		return errors.New("auth.token_auth.groups needs at least one group → key_id mapping")
+	}
+	ids := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		ids[k.ID] = struct{}{}
+	}
+	for _, g := range t.Groups {
+		if strings.TrimSpace(g.Group) == "" || strings.TrimSpace(g.KeyID) == "" {
+			return errors.New("auth.token_auth.groups entries need group and key_id")
+		}
+		if _, ok := ids[g.KeyID]; !ok {
+			return fmt.Errorf("auth.token_auth.groups: group %q maps to key_id %q, which is not in auth.virtual_keys", g.Group, g.KeyID)
+		}
+	}
+	return nil
 }
 
 // OIDCConfig configures the admin UI's OpenID Connect sign-in.
@@ -618,6 +665,11 @@ func Parse(raw []byte, baseDir string) (*GatewayConfig, error) {
 	}
 	if cfg.Auth.OIDC != nil {
 		if err := cfg.Auth.OIDC.validate(); err != nil {
+			return nil, err
+		}
+	}
+	if cfg.Auth.TokenAuth != nil {
+		if err := cfg.Auth.TokenAuth.validate(cfg.Auth.VirtualKeys); err != nil {
 			return nil, err
 		}
 	}

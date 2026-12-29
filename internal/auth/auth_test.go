@@ -177,3 +177,55 @@ func TestToolPatternsAreValidatedAtLoad(t *testing.T) {
 		t.Fatalf("loaded key's tool lists not applied: %+v", p)
 	}
 }
+
+func TestTokenGroupsMapToKeyPermissions(t *testing.T) {
+	env := map[string]string{"K_AGENT": "sk-agent"}
+	mgr, err := NewManager([]KeySpec{
+		{ID: "agents", KeyEnv: "K_AGENT", AllowedModels: []string{"*"}},
+		{ID: "netbox-reader", TokenOnly: true, AllowedModels: []string{"embed-*"}, AllowedMCPServices: []string{"netbox"}, AllowedMCPTools: []string{"netbox:netbox_get_*"}, RPMLimit: 1, Tags: map[string]string{"tier": "ro"}},
+		{ID: "admins", TokenOnly: true, AllowedModels: []string{"*"}},
+		{ID: "no-secret"}, // neither a secret nor token_only: dropped, as before
+	}, nil, "", nil, func(k string) string { return env[k] })
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	if err := mgr.ConfigureTokenGroups([]GroupKey{{Group: "x", KeyID: "no-secret"}}); err == nil {
+		t.Fatal("mapping to a dropped key must fail")
+	}
+	if err := mgr.ConfigureTokenGroups([]GroupKey{{Group: "AI Admins", KeyID: "admins"}, {Group: "AI Readers", KeyID: "netbox-reader"}}); err != nil {
+		t.Fatalf("ConfigureTokenGroups: %v", err)
+	}
+
+	// A token-only key has no secret, so no bearer value reaches it.
+	if _, err := mgr.Authenticate(""); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("empty bearer with anonymous off: %v", err)
+	}
+
+	p, err := mgr.AuthenticateGroups("netbox-bot", []string{"Staff", "AI Readers"})
+	if err != nil {
+		t.Fatalf("reader: %v", err)
+	}
+	if p.KeyID != "netbox-reader" || p.Tags["user"] != "netbox-bot" || p.Tags["auth"] != "token" || p.Tags["tier"] != "ro" {
+		t.Fatalf("reader principal: %+v", p)
+	}
+	if !p.AllowsMCPTool("netbox", "netbox_get_objects") || p.AllowsMCPTool("netbox", "netbox_create_object") || p.AllowsModel("qwen-x") {
+		t.Fatalf("reader permissions not applied: %+v", p)
+	}
+	// The key's rate limit applies to token callers too (rpm 1).
+	if _, err := mgr.AuthenticateGroups("netbox-bot", []string{"AI Readers"}); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("second request within the minute: %v", err)
+	}
+	// Mapping order decides: a user in both groups gets the first mapping.
+	if p, err := mgr.AuthenticateGroups("ops", []string{"AI Readers", "AI Admins"}); err != nil || p.KeyID != "admins" {
+		t.Fatalf("first mapping wins: p=%+v err=%v", p, err)
+	}
+	if _, err := mgr.AuthenticateGroups("stranger", []string{"Staff"}); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("unmapped groups: %v", err)
+	}
+	// The key's own tags are not changed by a token caller.
+	for _, k := range mgr.ListKeys() {
+		if k.KeyID == "netbox-reader" && (k.Tags["user"] != "" || !k.TokenOnly) {
+			t.Fatalf("listed key changed: %+v", k)
+		}
+	}
+}

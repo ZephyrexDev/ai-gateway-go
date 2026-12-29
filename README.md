@@ -15,7 +15,7 @@ which add the Postgres usage backend (`internal/usage/pgusage`) for high volume:
 
 - **`internal/pool`**: Lock-free top-down tiered scheduler with weighted targets, per-target model overrides, ordered failover on transport/5xx errors, circuit-breaker cooldowns, bounded wait queueing (`queue_timeout_ms`), reservoir tie-breaking, `max_in_flight` 503 `Retry-After` backpressure (pool-wide, and per target: a target's own `max_in_flight` caps that endpoint alone), and optional prefix affinity (`prefix_affinity_chars`: requests whose prompts share their first N bytes pin to the same upstream by rendezvous hashing, so its prompt/KV cache is reused; a full, cooling or already-tried pin falls back to least-loaded) — shared across **all** model classes (`openai`, `decision`, `embeddings`, `comfyui`).
 - **`internal/billing`**: Multi-tenant pricing catalog (`input_per_1m_usd`, `cached_input_per_1m_usd`, `output_per_1m_usd`, `image_usd`, `mcp_call_usd`, retail overrides), per-customer `markup_pct`, monthly USD budgets (`monthly_budget_usd`, `soft_budget_pct`, `hard_cap`, `billing_cycle_day`), and invoice-ready JSON & CSV export.
-- **`internal/auth`**: Named virtual API keys (`key_env` / `key_sha256`), `client`/`team`/`tags`, key expiration (`expires_at`), model ACLs, MCP service & `client[.site]` target ACLs, per-key MCP tool ACLs (`allowed_mcp_tools` / `denied_mcp_tools` as `<service>:<tool>`, `*` and `prefix*` patterns, deny wins; a key's `tools/list` shows only what it may call, so a key can be held to an MCP server's read tools), sliding-window RPM/TPM rate limits (`429`), per-key & per-customer USD/token budgets (`402`, `X-AI-Gateway-Budget-Warning`), and admin key protection.
+- **`internal/auth`**: Named virtual API keys (`key_env` / `key_sha256`), `client`/`team`/`tags`, key expiration (`expires_at`), model ACLs, MCP service & `client[.site]` target ACLs, identity-provider (Authentik) access tokens mapped by group to a key's permissions, per-key MCP tool ACLs (`allowed_mcp_tools` / `denied_mcp_tools` as `<service>:<tool>`, `*` and `prefix*` patterns, deny wins; a key's `tools/list` shows only what it may call, so a key can be held to an MCP server's read tools), sliding-window RPM/TPM rate limits (`429`), per-key & per-customer USD/token budgets (`402`, `X-AI-Gateway-Budget-Warning`), and admin key protection.
 - **`internal/usage`**: Per-key/client/team/model token (sync + SSE streaming), image, MCP call, cost, and billable USD tracking with Prometheus `/metrics`, persisted through a backend:
   - `jsonl` (default) — an append-only ledger replayed into memory at start; simple, for modest volume.
   - `postgres` (`-tags postgres`) — records queue in memory and one writer `COPY`s them in batches, upserting a daily rollup in the same transaction. Totals and budgets seed from the rollup and billing reports run as SQL, so memory never holds the record history. While Postgres refuses writes, batches spill to a JSONL spool (`spool_path`) and are re-imported when it answers. `/metrics` adds `ai_gateway_usage_pg_{written,spooled,dropped,write_errors}_total` and `ai_gateway_usage_pg_queue_depth`.
@@ -61,6 +61,56 @@ through an OpenID Connect provider such as Authentik:
 - A cookie-authenticated request that changes state must send
   `X-Requested-With: aigw`, which a cross-site page cannot.
 - The admin Bearer key keeps working for scripts.
+
+## Identity-provider tokens on /v1 and /mcp
+
+Set `auth.token_auth` and callers may present an access token from an OpenID
+Connect provider such as Authentik instead of a virtual key. The caller's groups
+pick a virtual key, and that key's model, MCP service, target and tool limits,
+rate limits and budgets apply:
+
+```json
+"auth": {
+  "virtual_keys": [
+    {"id": "netbox-reader", "token_only": true,
+     "allowed_mcp_services": ["netbox"],
+     "allowed_mcp_tools": ["netbox:netbox_get_*", "netbox:netbox_search_objects"]},
+    {"id": "ai-users", "token_only": true, "allowed_models": ["*"], "rpm_limit": 60}
+  ],
+  "token_auth": {
+    "issuer": "https://auth.example.com/application/o/ai-gateway/",
+    "audiences": ["ai-gateway"],
+    "groups": [
+      {"group": "AI Users", "key_id": "ai-users"},
+      {"group": "NetBox Readers", "key_id": "netbox-reader"}
+    ]
+  }
+}
+```
+
+- A Bearer value shaped like a JWT is checked as a token; anything else is a
+  virtual key, so both kinds of caller work side by side.
+- Only RS256/384/512 and ES256/384/512 signatures are accepted, against the keys
+  the issuer publishes (`jwks_uri` from its discovery document). In Authentik,
+  give the OAuth2 provider a signing key: without one it signs with HS256, which
+  the gateway refuses. The issuer, audience (`audiences`: the client ids whose
+  tokens are accepted), `exp` and `nbf` are checked, with 60 s of clock skew.
+  Authentik gives each application its own issuer unless the provider's issuer
+  mode is global, so tokens from one `issuer` only are accepted.
+- `groups` is ordered: the first group the caller holds decides the key. A
+  caller in none of them gets 401. `groups_claim` (default `groups`) and
+  `user_claim` (default `preferred_username`, then `sub`) name the claims.
+- `token_only: true` declares a key with no secret of its own, used only through
+  `groups`. Usage is recorded under the key, with tags `auth=token` and
+  `user=<user>`; the key's rate limits and budgets are shared by everyone mapped
+  to it.
+- Signing keys are read on first use and every `keys_refresh_minutes` (default
+  60), and again (at most once a minute) when a token names an unknown key id.
+  While the provider is unreachable the keys already held keep working; before
+  any are held, token callers get 503.
+- For a machine caller, use an Authentik service account with the client
+  credentials grant; with the `profile` scope its groups are in the token like
+  a person's.
 
 ## Usage
 

@@ -57,6 +57,9 @@ type KeySpec struct {
 	MaxTokensBudget    int64             `json:"max_tokens_budget,omitempty"`
 	MaxSpendUSD        float64           `json:"max_spend_usd,omitempty"`
 	Disabled           bool              `json:"disabled,omitempty"`
+	// TokenOnly marks a permission set with no secret of its own: it is used only
+	// by callers whose identity-provider token maps to it through auth.token_auth.groups.
+	TokenOnly bool `json:"token_only,omitempty"`
 }
 
 // Principal is the authenticated caller attached to a request context.
@@ -76,6 +79,7 @@ type Principal struct {
 	MaxTokensBudget    int64             `json:"max_tokens_budget,omitempty"`
 	MaxSpendUSD        float64           `json:"max_spend_usd,omitempty"`
 	Disabled           bool              `json:"disabled,omitempty"`
+	TokenOnly          bool              `json:"token_only,omitempty"`
 	BudgetWarning      bool              `json:"budget_warning,omitempty"`
 }
 
@@ -273,6 +277,72 @@ type Manager struct {
 	hasAdminHash   bool
 	allowAnonymous bool
 	anonymousKeyID string
+	groupKeys      []GroupKey
+}
+
+// GroupKey maps an identity-provider group to the virtual key whose permissions,
+// rate limits and budgets a caller in that group gets.
+type GroupKey struct {
+	Group string `json:"group"`
+	KeyID string `json:"key_id"`
+}
+
+// ConfigureTokenGroups sets the ordered group → key mapping used by
+// AuthenticateGroups. Every key it names must exist.
+func (m *Manager) ConfigureTokenGroups(mapping []GroupKey) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, g := range mapping {
+		if strings.TrimSpace(g.Group) == "" || strings.TrimSpace(g.KeyID) == "" {
+			return errors.New("token group mapping needs both group and key_id")
+		}
+		if _, ok := m.entries[g.KeyID]; !ok {
+			return fmt.Errorf("token group %q maps to unknown virtual key %q (a key with no secret needs token_only: true)", g.Group, g.KeyID)
+		}
+	}
+	m.groupKeys = append([]GroupKey(nil), mapping...)
+	return nil
+}
+
+// AuthenticateGroups admits a caller already verified by an identity provider.
+// The first mapping (in configured order) whose group the caller holds decides
+// the key; the caller gets that key's permissions, limits and budgets, and its
+// usage is recorded under the key with the user in the "user" tag. A caller in
+// no mapped group is refused.
+func (m *Manager) AuthenticateGroups(user string, groups []string) (*Principal, error) {
+	held := make(map[string]struct{}, len(groups))
+	for _, g := range groups {
+		held[g] = struct{}{}
+	}
+	m.mu.RLock()
+	var matched *keyEntry
+	for _, gk := range m.groupKeys {
+		if _, ok := held[gk.Group]; !ok {
+			continue
+		}
+		if e, ok := m.entries[gk.KeyID]; ok && !e.principal.Disabled {
+			matched = e
+			break
+		}
+	}
+	m.mu.RUnlock()
+	if matched == nil {
+		return nil, fmt.Errorf("%w: no mapped group", ErrUnauthorized)
+	}
+	p, err := m.admit(matched)
+	if err != nil {
+		return nil, err
+	}
+	tags := make(map[string]string, len(p.Tags)+2)
+	for k, v := range p.Tags {
+		tags[k] = v
+	}
+	tags["auth"] = "token"
+	if user != "" {
+		tags["user"] = user
+	}
+	p.Tags = tags
+	return p, nil
 }
 
 // ConfigureAnonymous enables or disables mixed anonymous + virtual-key mode.
@@ -381,6 +451,7 @@ func (m *Manager) addLocked(s KeySpec, getenv func(string) string) error {
 			MaxTokensBudget:    s.MaxTokensBudget,
 			MaxSpendUSD:        s.MaxSpendUSD,
 			Disabled:           s.Disabled,
+			TokenOnly:          s.TokenOnly,
 		},
 		expiresAt: exp,
 	}
@@ -397,13 +468,13 @@ func (m *Manager) addLocked(s KeySpec, getenv func(string) string) error {
 			e.hasHash = true
 		}
 	}
-	if e.hasHash {
+	if e.hasHash || s.TokenOnly {
 		m.entries[s.ID] = e
 	}
 	return nil
 }
 
-// Enabled reports whether at least one virtual key is active.
+// Enabled reports whether at least one virtual key (token_only ones included) is active.
 func (m *Manager) Enabled() bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -460,18 +531,26 @@ func (m *Manager) Authenticate(bearer string) (*Principal, error) {
 			}
 		}
 	}
-	var custCfg billing.CustomerConfig
-	var hasCust bool
-	var custSpent float64
-	if matched != nil && matched.principal.Client != "" {
-		custCfg, hasCust = m.customers[matched.principal.Client]
-		custSpent = m.customerSpend[matched.principal.Client]
-	}
 	m.mu.RUnlock()
 
 	if matched == nil {
 		return nil, ErrUnauthorized
 	}
+	return m.admit(matched)
+}
+
+// admit applies customer budgets and the key's rate limits to a matched key and
+// returns a copy of its principal.
+func (m *Manager) admit(matched *keyEntry) (*Principal, error) {
+	var custCfg billing.CustomerConfig
+	var hasCust bool
+	var custSpent float64
+	m.mu.RLock()
+	if matched.principal.Client != "" {
+		custCfg, hasCust = m.customers[matched.principal.Client]
+		custSpent = m.customerSpend[matched.principal.Client]
+	}
+	m.mu.RUnlock()
 	if hasCust && custCfg.MonthlyBudgetUSD > 0 && custCfg.HardCap && custSpent >= custCfg.MonthlyBudgetUSD {
 		return nil, fmt.Errorf("%w: customer %q reached monthly budget $%.2f", ErrBudgetExceeded, custCfg.ID, custCfg.MonthlyBudgetUSD)
 	}

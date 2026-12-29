@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/ZephyrexDev/ai-gateway-go/internal/auth"
+	"github.com/ZephyrexDev/ai-gateway-go/internal/tokenauth"
 )
 
 type ctxKey string
@@ -136,9 +137,16 @@ func writeAuthError(w http.ResponseWriter, status int, errType, msg string) {
 	})
 }
 
+// TokenVerifier checks an identity-provider access token (see internal/tokenauth).
+type TokenVerifier interface {
+	Verify(ctx context.Context, raw string) (tokenauth.Identity, error)
+}
+
 // VirtualKeyAuth authenticates callers against mgr, enforcing RPM/TPM limits
-// and cumulative token budgets. /health, /metrics, and /admin/* are handled separately.
-func VirtualKeyAuth(mgr *auth.Manager) Middleware {
+// and cumulative token budgets. When tv is non-nil, a Bearer token shaped like a
+// JWT is verified with tv and admitted by its groups (mgr.AuthenticateGroups);
+// any other token is a virtual key. /health, /metrics, and /admin/* are handled separately.
+func VirtualKeyAuth(mgr *auth.Manager, tv TokenVerifier) Middleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/health" || r.URL.Path == "/metrics" || strings.HasPrefix(r.URL.Path, "/admin/") {
@@ -153,9 +161,20 @@ func VirtualKeyAuth(mgr *auth.Manager) Middleware {
 			if !ok || strings.TrimSpace(tok) == "" {
 				tok = strings.TrimSpace(r.Header.Get("x-api-key"))
 			}
-			principal, err := mgr.Authenticate(tok)
+			var principal *auth.Principal
+			var err error
+			if tv != nil && tokenauth.LooksLikeJWT(strings.TrimSpace(tok)) {
+				var id tokenauth.Identity
+				if id, err = tv.Verify(r.Context(), strings.TrimSpace(tok)); err == nil {
+					principal, err = mgr.AuthenticateGroups(id.User, id.Groups)
+				}
+			} else {
+				principal, err = mgr.Authenticate(tok)
+			}
 			if err != nil {
 				switch {
+				case errors.Is(err, tokenauth.ErrUnavailable):
+					writeAuthError(w, http.StatusServiceUnavailable, "authentication_error", "identity provider unavailable")
 				case errors.Is(err, auth.ErrRateLimited):
 					w.Header().Set("Retry-After", "10")
 					writeAuthError(w, http.StatusTooManyRequests, "rate_limit_error", err.Error())

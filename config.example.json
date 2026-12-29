@@ -26,8 +26,23 @@
         "allowed_mcp_services": ["netbox"],
         "allowed_mcp_tools": ["netbox:netbox_get_*", "netbox:netbox_search_objects"],
         "denied_mcp_tools": ["netbox:netbox_get_changelogs"]
+      },
+      {
+        "id": "sso-users",
+        "token_only": true,
+        "client": "zephyrex",
+        "allowed_models": ["*"],
+        "rpm_limit": 60
       }
-    ]
+    ],
+    "token_auth": {
+      "issuer": "https://auth.example.com/application/o/ai-gateway/",
+      "audiences": ["ai-gateway"],
+      "groups": [
+        {"group": "AI Users", "key_id": "sso-users"},
+        {"group": "NetBox Readers", "key_id": "netbox-reader"}
+      ]
+    }
   },
   "usage": {
     "log_path": "/var/lib/ai-gateway/usage.jsonl"
