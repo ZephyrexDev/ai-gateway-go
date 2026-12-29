@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -200,5 +201,77 @@ func TestMCPTargetACLEnforcement(t *testing.T) {
 	}
 	if _, err := router.CallServiceTool(ctx, "opnsense", "get_interfaces", map[string]any{"target": "globex"}); err == nil {
 		t.Fatal("expected globex target to be forbidden for zephyrex-only key")
+	}
+}
+
+func TestMCPToolACLEnforcementAndListing(t *testing.T) {
+	cfg := testMCPConfig(t)
+	fake := &fakeInvoker{
+		tools: map[string][]ToolDef{
+			"http://house/mcp": {
+				{Name: "get_interfaces", InputSchema: map[string]any{}},
+				{Name: "set_rule", InputSchema: map[string]any{}},
+			},
+			"http://nc-z/mcp": {
+				{Name: "deck_get_boards", InputSchema: map[string]any{}},
+				{Name: "deck_create_card_comment", InputSchema: map[string]any{}},
+			},
+			"http://erp/mcp": {{Name: "add_comment", InputSchema: map[string]any{}}},
+		},
+	}
+	router := NewRouter(cfg.MCP, true, fake, nil)
+
+	// A read-only key: opnsense get_* and nextcloud deck_get_*; erpnext not permitted at all.
+	ctx := auth.WithPrincipal(context.Background(), &auth.Principal{
+		KeyID:              "read-only",
+		AllowedMCPServices: []string{"opnsense", "nextcloud"},
+		AllowedMCPTools:    []string{"opnsense:get_*", "nextcloud:deck_get_*"},
+	})
+
+	if _, err := router.CallServiceTool(ctx, "opnsense", "get_interfaces", map[string]any{}); err != nil {
+		t.Fatalf("permitted read tool failed: %v", err)
+	}
+	calls := len(fake.calls)
+	_, err := router.CallServiceTool(ctx, "opnsense", "set_rule", map[string]any{})
+	if !errors.Is(err, auth.ErrForbidden) {
+		t.Fatalf("write tool: want ErrForbidden, got %v", err)
+	}
+	if len(fake.calls) != calls {
+		t.Fatal("a refused tool must never reach the upstream")
+	}
+
+	// tools/list shows only what the key may call; the cache stays complete for others.
+	listed, err := router.ListAllTools(ctx)
+	if err != nil {
+		t.Fatalf("ListAllTools: %v", err)
+	}
+	var names []string
+	for _, tl := range listed {
+		names = append(names, tl.Name)
+	}
+	if got := strings.Join(names, ","); got != "deck_get_boards,get_interfaces" {
+		t.Fatalf("read-only key lists %q, want deck_get_boards,get_interfaces (no writes, no mapped write, no erpnext)", got)
+	}
+	open, err := router.ListAllTools(context.Background())
+	if err != nil || len(open) != 6 {
+		t.Fatalf("an unrestricted caller still lists all 6 tools (1 mapped + 5): %d, err=%v", len(open), err)
+	}
+
+	// The mapped tool runs deck_create_card_comment upstream, so the read-only key may not call it.
+	if _, err := router.CallAnyTool(ctx, "kanban_comment", map[string]any{"card_id": 1, "body": "x"}); !errors.Is(err, auth.ErrForbidden) {
+		t.Fatalf("mapped write: want ErrForbidden, got %v", err)
+	}
+
+	// A key that may write comments sees and calls the mapped tool.
+	writer := auth.WithPrincipal(context.Background(), &auth.Principal{
+		KeyID:           "commenter",
+		AllowedMCPTools: []string{"nextcloud:deck_create_card_comment"},
+	})
+	mapped := router.ListMappedTools(writer)
+	if len(mapped) != 1 || mapped[0].Name != "kanban_comment" {
+		t.Fatalf("commenter should see kanban_comment: %+v", mapped)
+	}
+	if _, err := router.CallAnyTool(writer, "kanban_comment", map[string]any{"card_id": 1, "body": "x"}); err != nil {
+		t.Fatalf("commenter mapped call: %v", err)
 	}
 }

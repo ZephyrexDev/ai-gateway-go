@@ -18,6 +18,14 @@
         "rpm_limit": 120,
         "tpm_limit": 500000,
         "max_tokens_budget": 0
+      },
+      {
+        "id": "netbox-reader",
+        "key_env": "AI_GATEWAY_NETBOX_READER_KEY",
+        "client": "zephyrex",
+        "allowed_mcp_services": ["netbox"],
+        "allowed_mcp_tools": ["netbox:netbox_get_*", "netbox:netbox_search_objects"],
+        "denied_mcp_tools": ["netbox:netbox_get_changelogs"]
       }
     ]
   },

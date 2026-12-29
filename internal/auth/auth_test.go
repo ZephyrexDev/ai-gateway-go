@@ -120,3 +120,60 @@ func TestAllowAnonymousMixedMode(t *testing.T) {
 		t.Fatalf("expected ErrRateLimited on lan-default, got %v", err)
 	}
 }
+
+func TestPrincipalAllowsMCPTool(t *testing.T) {
+	readOnly := &Principal{
+		AllowedMCPTools: []string{"netbox:netbox_get_*", "netbox:netbox_search_objects", "*:ping"},
+		DeniedMCPTools:  []string{"netbox:netbox_get_secret*"},
+	}
+	cases := []struct {
+		service, tool string
+		want          bool
+	}{
+		{"netbox", "netbox_get_objects", true},
+		{"netbox", "netbox_search_objects", true},
+		{"netbox", "netbox_create_object", false},
+		{"netbox", "netbox_get_secrets", false}, // deny wins over the allow prefix
+		{"semaphore", "ping", true},             // "*" service part
+		{"semaphore", "run_task", false},
+	}
+	for _, c := range cases {
+		if got := readOnly.AllowsMCPTool(c.service, c.tool); got != c.want {
+			t.Errorf("AllowsMCPTool(%q, %q) = %v, want %v", c.service, c.tool, got, c.want)
+		}
+	}
+
+	denyOnly := &Principal{DeniedMCPTools: []string{"semaphore:*"}}
+	if denyOnly.AllowsMCPTool("semaphore", "list_tasks") || !denyOnly.AllowsMCPTool("netbox", "netbox_create_object") {
+		t.Error("an empty allow list allows everything a deny entry does not match")
+	}
+	var anon *Principal
+	if !anon.AllowsMCPTool("netbox", "anything") {
+		t.Error("a nil principal (auth off) allows every tool")
+	}
+}
+
+func TestToolPatternsAreValidatedAtLoad(t *testing.T) {
+	env := map[string]string{"K": "sk-1"}
+	for _, bad := range [][]string{{"netbox_get_objects"}, {":netbox_get_objects"}, {"netbox:"}} {
+		_, err := NewManager([]KeySpec{{ID: "k", KeyEnv: "K", AllowedMCPTools: bad}}, nil, "", nil, func(k string) string { return env[k] })
+		if err == nil {
+			t.Errorf("allowed_mcp_tools %q: expected a load error", bad)
+		}
+		_, err = NewManager([]KeySpec{{ID: "k", KeyEnv: "K", DeniedMCPTools: bad}}, nil, "", nil, func(k string) string { return env[k] })
+		if err == nil {
+			t.Errorf("denied_mcp_tools %q: expected a load error", bad)
+		}
+	}
+	mgr, err := NewManager([]KeySpec{{ID: "k", KeyEnv: "K", AllowedMCPTools: []string{"netbox:netbox_get_*"}, DeniedMCPTools: []string{"*:delete_*"}}}, nil, "", nil, func(k string) string { return env[k] })
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	p, err := mgr.Authenticate("sk-1")
+	if err != nil {
+		t.Fatalf("Authenticate: %v", err)
+	}
+	if !p.AllowsMCPTool("netbox", "netbox_get_objects") || p.AllowsMCPTool("netbox", "netbox_create_object") || p.AllowsMCPTool("netbox", "delete_x") {
+		t.Fatalf("loaded key's tool lists not applied: %+v", p)
+	}
+}

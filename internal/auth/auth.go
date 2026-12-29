@@ -50,6 +50,8 @@ type KeySpec struct {
 	AllowedModels      []string          `json:"allowed_models,omitempty"`
 	AllowedMCPServices []string          `json:"allowed_mcp_services,omitempty"`
 	AllowedMCPTargets  []string          `json:"allowed_mcp_targets,omitempty"`
+	AllowedMCPTools    []string          `json:"allowed_mcp_tools,omitempty"`
+	DeniedMCPTools     []string          `json:"denied_mcp_tools,omitempty"`
 	RPMLimit           int               `json:"rpm_limit,omitempty"`
 	TPMLimit           int64             `json:"tpm_limit,omitempty"`
 	MaxTokensBudget    int64             `json:"max_tokens_budget,omitempty"`
@@ -67,6 +69,8 @@ type Principal struct {
 	AllowedModels      []string          `json:"allowed_models,omitempty"`
 	AllowedMCPServices []string          `json:"allowed_mcp_services,omitempty"`
 	AllowedMCPTargets  []string          `json:"allowed_mcp_targets,omitempty"`
+	AllowedMCPTools    []string          `json:"allowed_mcp_tools,omitempty"`
+	DeniedMCPTools     []string          `json:"denied_mcp_tools,omitempty"`
 	RPMLimit           int               `json:"rpm_limit,omitempty"`
 	TPMLimit           int64             `json:"tpm_limit,omitempty"`
 	MaxTokensBudget    int64             `json:"max_tokens_budget,omitempty"`
@@ -120,6 +124,52 @@ func (p *Principal) AllowsMCPTarget(canonicalTarget string) bool {
 		}
 	}
 	return false
+}
+
+// AllowsMCPTool reports whether p may call tool on service. Entries in
+// AllowedMCPTools and DeniedMCPTools are "<service>:<tool>"; either part may be
+// "*", and a tool part ending in "*" matches by prefix (e.g. "netbox:netbox_get_*",
+// which holds a key to NetBox's read tools). A denied match always wins; an empty
+// allow list allows every tool the key's services and targets already permit.
+func (p *Principal) AllowsMCPTool(service, tool string) bool {
+	if p == nil {
+		return true
+	}
+	if matchToolList(p.DeniedMCPTools, service, tool) {
+		return false
+	}
+	if len(p.AllowedMCPTools) == 0 {
+		return true
+	}
+	return matchToolList(p.AllowedMCPTools, service, tool)
+}
+
+func matchToolList(patterns []string, service, tool string) bool {
+	for _, pat := range patterns {
+		svcPat, toolPat, ok := strings.Cut(pat, ":")
+		if !ok {
+			continue // malformed entries never match (addLocked refuses them)
+		}
+		if svcPat != "*" && svcPat != service {
+			continue
+		}
+		if matchList([]string{toolPat}, tool) {
+			return true
+		}
+	}
+	return false
+}
+
+// validToolPatterns checks that every entry is "<service>:<tool>" with both parts
+// non-empty, so a typo cannot silently allow or deny nothing.
+func validToolPatterns(field string, patterns []string) error {
+	for _, pat := range patterns {
+		svcPat, toolPat, ok := strings.Cut(pat, ":")
+		if !ok || strings.TrimSpace(svcPat) == "" || strings.TrimSpace(toolPat) == "" {
+			return fmt.Errorf("%s entry %q must be \"<service>:<tool>\" (either part may be \"*\")", field, pat)
+		}
+	}
+	return nil
 }
 
 func matchList(patterns []string, value string) bool {
@@ -301,6 +351,12 @@ func (m *Manager) addLocked(s KeySpec, getenv func(string) string) error {
 		}
 		exp = parsed
 	}
+	if err := validToolPatterns("allowed_mcp_tools", s.AllowedMCPTools); err != nil {
+		return fmt.Errorf("virtual key %q: %w", s.ID, err)
+	}
+	if err := validToolPatterns("denied_mcp_tools", s.DeniedMCPTools); err != nil {
+		return fmt.Errorf("virtual key %q: %w", s.ID, err)
+	}
 	var tags map[string]string
 	if len(s.Tags) > 0 {
 		tags = make(map[string]string, len(s.Tags))
@@ -318,6 +374,8 @@ func (m *Manager) addLocked(s KeySpec, getenv func(string) string) error {
 			AllowedModels:      append([]string(nil), s.AllowedModels...),
 			AllowedMCPServices: append([]string(nil), s.AllowedMCPServices...),
 			AllowedMCPTargets:  append([]string(nil), s.AllowedMCPTargets...),
+			AllowedMCPTools:    append([]string(nil), s.AllowedMCPTools...),
+			DeniedMCPTools:     append([]string(nil), s.DeniedMCPTools...),
 			RPMLimit:           s.RPMLimit,
 			TPMLimit:           s.TPMLimit,
 			MaxTokensBudget:    s.MaxTokensBudget,

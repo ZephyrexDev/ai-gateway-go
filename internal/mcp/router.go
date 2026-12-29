@@ -150,8 +150,34 @@ func extractTarget(args map[string]any) (string, map[string]any) {
 	return target, cleaned
 }
 
-// ListServiceTools fetches (and caches) filtered, target-augmented tools for serviceName.
+// ListServiceTools returns serviceName's tools that the caller's key may call:
+// the service's own enabled/disabled filters, then the key's service and tool
+// permissions. A key not permitted for the service sees none of its tools.
 func (r *Router) ListServiceTools(ctx context.Context, serviceName string) ([]ToolDef, error) {
+	tools, err := r.serviceTools(ctx, serviceName)
+	if err != nil {
+		return nil, err
+	}
+	return r.visibleServiceTools(auth.FromContext(ctx), serviceName, tools), nil
+}
+
+// visibleServiceTools keeps the tools p may call on serviceName.
+func (r *Router) visibleServiceTools(p *auth.Principal, serviceName string, tools []ToolDef) []ToolDef {
+	if !p.AllowsMCPService(serviceName) {
+		return nil
+	}
+	out := make([]ToolDef, 0, len(tools))
+	for _, t := range tools {
+		if p.AllowsMCPTool(serviceName, t.Name) {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// serviceTools fetches (and caches) the service-filtered, target-augmented tools
+// for serviceName, the same for every caller.
+func (r *Router) serviceTools(ctx context.Context, serviceName string) ([]ToolDef, error) {
 	r.mu.RLock()
 	if cached, ok := r.toolCache[serviceName]; ok {
 		r.mu.RUnlock()
@@ -200,8 +226,33 @@ func (r *Router) ListServiceTools(ctx context.Context, serviceName string) ([]To
 	return out, nil
 }
 
-// ListMappedTools returns all cross-service canonical mapped tools.
-func (r *Router) ListMappedTools() []ToolDef {
+// ListMappedTools returns the cross-service canonical mapped tools the caller's
+// key may call through at least one of their routes.
+func (r *Router) ListMappedTools(ctx context.Context) []ToolDef {
+	p := auth.FromContext(ctx)
+	all := r.allMappedTools()
+	out := make([]ToolDef, 0, len(all))
+	for _, t := range all {
+		if r.mappedToolVisible(p, r.cfg.MappedTools[t.Name]) {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// mappedToolVisible reports whether p may call mt through any route: the route's
+// service and upstream tool are both permitted.
+func (r *Router) mappedToolVisible(p *auth.Principal, mt config.MappedToolConfig) bool {
+	for _, route := range mt.Routes {
+		if p.AllowsMCPService(route.Service) && p.AllowsMCPTool(route.Service, route.UpstreamTool) {
+			return true
+		}
+	}
+	return false
+}
+
+// allMappedTools returns every cross-service canonical mapped tool.
+func (r *Router) allMappedTools() []ToolDef {
 	names := make([]string, 0, len(r.cfg.MappedTools))
 	for k := range r.cfg.MappedTools {
 		names = append(names, k)
@@ -229,7 +280,7 @@ func (r *Router) ListMappedTools() []ToolDef {
 func (r *Router) ListAllTools(ctx context.Context) ([]ToolDef, error) {
 	seen := make(map[string]struct{})
 	var combined []ToolDef
-	for _, t := range r.ListMappedTools() {
+	for _, t := range r.ListMappedTools(ctx) {
 		seen[t.Name] = struct{}{}
 		combined = append(combined, t)
 	}
@@ -267,6 +318,10 @@ func (r *Router) CallServiceTool(ctx context.Context, serviceName, toolName stri
 	}
 	if !svc.AllowsTool(toolName) {
 		return nil, fmt.Errorf("tool %q is disabled on service %q", toolName, serviceName)
+	}
+	if !p.AllowsMCPTool(serviceName, toolName) {
+		r.recordMCP(ctx, serviceName, toolName, "", "", 403, start)
+		return nil, fmt.Errorf("%w: key not permitted for mcp tool %q on service %q", auth.ErrForbidden, toolName, serviceName)
 	}
 	target, forwardArgs := extractTarget(args)
 	canonicalTarget, site, err := svc.Resolve(target)
@@ -308,6 +363,10 @@ func (r *Router) CallMappedTool(ctx context.Context, toolName string, args map[s
 	if !p.AllowsMCPService(route.Service) {
 		r.recordMCP(ctx, route.Service, toolName, target, "", 403, start)
 		return nil, fmt.Errorf("%w: key not permitted for mcp service %q", auth.ErrForbidden, route.Service)
+	}
+	if !p.AllowsMCPTool(route.Service, route.UpstreamTool) {
+		r.recordMCP(ctx, route.Service, toolName, target, "", 403, start)
+		return nil, fmt.Errorf("%w: key not permitted for mcp tool %q on service %q", auth.ErrForbidden, route.UpstreamTool, route.Service)
 	}
 	svc := r.cfg.Services[route.Service]
 	canonicalTarget, site, err := svc.Resolve(route.Target)
