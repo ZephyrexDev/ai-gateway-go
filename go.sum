@@ -1,3 +1,5 @@
+github.com/ZephyrexDev/ai-bus-go v0.0.0-20270101173219-9815bd3ced18 h1:FP1/OsWiaErj9/ZFpMOWJjSSW4XiTh4uqrAT6+N4dYE=
+github.com/ZephyrexDev/ai-bus-go v0.0.0-20270101173219-9815bd3ced18/go.mod h1:nY3wX8aYzbF9AHYNML7p+GUExKlucdprt/EduShBnEQ=
 github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
 github.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=
 github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=

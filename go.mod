@@ -2,7 +2,10 @@ module github.com/ZephyrexDev/ai-gateway-go
 
 go 1.24.0
 
-require github.com/jackc/pgx/v5 v5.8.0
+require (
+	github.com/ZephyrexDev/ai-bus-go v0.0.0-20270101173219-9815bd3ced18
+	github.com/jackc/pgx/v5 v5.8.0
+)
 
 require (
 	github.com/jackc/pgpassfile v1.0.0 // indirect

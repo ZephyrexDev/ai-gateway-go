@@ -181,6 +181,28 @@ BIFROST_PG_DSN=postgres://… ai-gateway import-bifrost --config config.json
   takes the DSN from its `logs_store` instead, so no copy of Bifrost's database
   password is needed (the environment variable wins when set).
 
+## Agent message hub
+
+`ai-gateway bus-router` runs the central router of the
+[ai-bus-go](https://github.com/ZephyrexDev/ai-bus-go) agent message bus. Each host's
+`ai-bus` broker keeps one TLS connection to it, and the router carries messages
+between agents on different hosts by name, holding mail for a host that is offline.
+It enforces the bus's loop-safety rules.
+
+It runs as its own process and unit, apart from `serve`, so a bus fault never takes LLM
+routing with it. It reads no gateway config; its settings are ai-bus-go's:
+
+| Setting | Meaning |
+|---|---|
+| `AI_BUS_ROUTER_LISTEN` | `host:port` to listen on (TLS 1.3 only) |
+| `AI_BUS_ROUTER_STATE` | state file: names, queued mail, counters (written 0600) |
+| `AI_BUS_ROUTER_CERT_FILE`, `AI_BUS_ROUTER_KEY_FILE` | server certificate and key; the key must not be readable by group or others |
+| `AI_BUS_ROUTER_HOSTS_FILE` | one `<host-id> <sha256 hex of its token>` line per host; the router never holds a token |
+| `AI_BUS_ROUTER_DISABLED` | off-switch file (default `router.disabled` beside the state file) |
+| `AI_BUS_ROUTER_RETENTION_SECONDS`, `AI_BUS_ROUTER_RETENTION_COUNT` | optional expiry of held mail; unset holds it indefinitely |
+
+A missing or bad setting exits 64, and an unreadable state file exits 2.
+
 ## Development
 
 ```bash

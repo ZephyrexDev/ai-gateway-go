@@ -2,6 +2,7 @@
 
 // Command ai-gateway runs the unified AI & MCP gateway (or a single subsystem:
 // mcp, llm, images) from one static Go binary with SIGHUP live config reload.
+// `ai-gateway bus-router` runs the agent message router as its own process.
 package main
 
 import (
@@ -16,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ZephyrexDev/ai-bus-go/routerd"
 	"github.com/ZephyrexDev/ai-gateway-go/internal/config"
 	"github.com/ZephyrexDev/ai-gateway-go/internal/gateway"
 	"github.com/ZephyrexDev/ai-gateway-go/internal/usage"
@@ -31,6 +33,19 @@ func run(rawArgs []string) int {
 	if len(args) > 0 && args[0][0] != '-' {
 		subcmd = args[0]
 		args = args[1:]
+	}
+
+	// The agent message router is its own process and unit, so a bus fault never
+	// takes LLM routing down with it. It reads its settings from AI_BUS_ROUTER_*,
+	// not from the gateway config (ai-bus-go routerd).
+	if subcmd == "bus-router" {
+		if len(args) > 0 {
+			fmt.Fprintln(os.Stderr, "error: bus-router takes no arguments; it reads AI_BUS_ROUTER_* settings")
+			return routerd.ExitUsage
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+		defer stop()
+		return routerd.Run(ctx, os.Stderr)
 	}
 
 	fs := flag.NewFlagSet("ai-gateway "+subcmd, flag.ExitOnError)
@@ -86,7 +101,7 @@ func run(rawArgs []string) int {
 	case "images":
 		opts = gateway.Options{EnableImages: true}
 	default:
-		fmt.Fprintf(os.Stderr, "unknown subcommand %q (expected: serve, mcp, llm, images, validate, import-bifrost)\n", subcmd)
+		fmt.Fprintf(os.Stderr, "unknown subcommand %q (expected: serve, mcp, llm, images, validate, import-bifrost, bus-router)\n", subcmd)
 		return 2
 	}
 
